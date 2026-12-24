@@ -6,6 +6,7 @@ const resources = @import("resources.zig");
 const pollution = @import("pollution.zig");
 const agriculture = @import("agriculture.zig");
 const finance = @import("finance.zig");
+const climate = @import("climate.zig");
 const agents = @import("agents.zig");
 
 const Demographics = population.Demographics;
@@ -14,6 +15,7 @@ const ResourceEngine = resources.ResourceEngine;
 const PollutionEngine = pollution.PollutionEngine;
 const AgricultureEngine = agriculture.AgricultureEngine;
 const FinanceEngine = finance.FinanceEngine;
+const ClimateEngine = climate.ClimateEngine;
 
 /// High-speed demographic safety validation asserting no NaN, Inf, or negative cohorts.
 pub inline fn assertDemographicSafety(dem: *const Demographics) void {
@@ -66,6 +68,7 @@ pub fn main() !void {
     var pol = PollutionEngine.init();
     var agr = AgricultureEngine.init();
     var fin = FinanceEngine.init();
+    var clim = ClimateEngine.init(calib.atmospheric_carbon_gtc, calib.temperature_anomaly);
 
     var agent_sys: ?*agents.AgentSystem = null;
     if (use_agents) {
@@ -73,22 +76,22 @@ pub fn main() !void {
     }
     defer if (agent_sys) |sys| sys.deinit();
 
-    // DICE Climate State
-    var atmospheric_carbon_gtc: f64 = calib.atmospheric_carbon_gtc;
-    var temperature_anomaly: f64 = calib.temperature_anomaly;
-
     // 2. Generate Hardware-Aligned Curves (padded to [104]f64 align(64))
     const econ_curves = economy.generateDefaultCurves();
     const rsc_curves = resources.generateDefaultCurves();
     const pol_curves = pollution.generateDefaultCurves();
     const agr_curves = agriculture.generateDefaultCurves();
     const fin_curves = finance.generateDefaultCurves();
-    _ = rsc_curves;
+    const vitals = population.generateDefaultVitalRates();
 
     // Seed initial population for benchmark
     dem.loadInitialData(calib.init_m, calib.init_f);
 
-    try stdout.print("Initial Population (Year 0): {d:.2} Billion\n", .{dem.state.total_pop / 1_000_000_000.0});
+    try stdout.print("Initial Population (Year 0): {d:.2} Billion (Baseline e0: M {d:.1}y / F {d:.1}y)\n", .{
+        dem.state.total_pop / 1_000_000_000.0,
+        population.computeLifeExpectancy(&vitals.base_mort_m),
+        population.computeLifeExpectancy(&vitals.base_mort_f),
+    });
 
     // 3. Calibration Check (Year 0 baseline)
     const initial_econ = econ.step(&dem.state.males, &dem.state.females, &econ_curves);
@@ -97,6 +100,7 @@ pub fn main() !void {
         dem.state.total_pop,
         monetary_scale,
     );
+    const initial_rsc_pop = ResourceEngine.calculateEffectivePopulation(&dem.state.males, &dem.state.females, &rsc_curves);
 
     try stdout.print("\nCalibration Check (Year 0):\n", .{});
     try stdout.print("  Target Industrial Output: ~$31.50 Trillion  | Actual: ${d:.2} Trillion (W3 Real IOPC: ${d:.1})\n", .{
@@ -109,13 +113,6 @@ pub fn main() !void {
     try stdout.print("  Target Pollution Initial: 2.50e7 units      | Actual: {e:.2} units (PPOLX: {d:.4})\n", .{ pol.state.ppol, pol.state.ppolx });
     try stdout.print("  Target Arable Land Init:  0.90 Billion ha   | Actual: {d:.2} Billion ha\n\n", .{agr.state.arable_land / 1.0e9});
 
-    // 4. Baseline Vital Rates
-    var asfr = [_]f64{0.0} ** 104;
-    for (15..50) |i| asfr[i] = 0.05; // 5% fertility for reproductive females (15-49)
-
-    const base_mort_m = [_]f64{0.01} ** 104; // 1% annual base mortality
-    const base_mort_f = [_]f64{0.01} ** 104;
-
     const num_simulations: usize = if (use_agents) 1 else 10_000;
     const years_per_sim: usize = 103;
 
@@ -125,7 +122,7 @@ pub fn main() !void {
 
     // Outputs of last step for validation and anti-DCE
     var last_econ_state = initial_econ;
-    var last_rsc_out = rsc.step(dem.state.total_pop, initial_bio.iopc_w3_usd.value, 1.0);
+    var last_rsc_out = rsc.step(initial_rsc_pop, initial_bio.iopc_w3_usd.value, 1.0);
     var last_pol_out = pol.step(dem.state.total_pop, last_rsc_out.pcrum, 5.0, 0.9e9, 1.0);
     var last_agr_out = agr.step(
         dem.state.total_pop,
@@ -136,6 +133,7 @@ pub fn main() !void {
         1.0,
     );
     var last_fin_out = fin.step();
+    var last_clim_out = clim.step(initial_econ.energy_twh, 1.0);
 
     for (0..num_simulations) |_| {
         // Reset state for each independent simulation run (Zero heap allocation in loop)
@@ -146,20 +144,20 @@ pub fn main() !void {
         pol = PollutionEngine.init();
         agr = AgricultureEngine.init();
         fin = FinanceEngine.init();
+        clim = ClimateEngine.init(calib.atmospheric_carbon_gtc, calib.temperature_anomaly);
         if (agent_sys) |sys| sys.reset();
-        atmospheric_carbon_gtc = calib.atmospheric_carbon_gtc;
-        temperature_anomaly = calib.temperature_anomaly;
 
         for (0..years_per_sim) |_| {
             // STEP 0: Finance (New Keynesian 3-Equation macro cycle)
             last_fin_out = fin.step();
             const u_mult = last_fin_out.unemployment_multiplier;
 
-            // STEP 1: Demographic Aggregation (Single-pass hardware-aligned vector scan)
+            // STEP 1: Demographic Aggregation (Single-pass hardware-aligned Collision-Zone scan)
             const total_pop = dem.state.total_pop;
             var total_labor: f64 = 0.0;
             var total_food_demand: f64 = 0.0;
             var total_energy: f64 = 0.0;
+            var total_rsc_pop: f64 = 0.0;
 
             for (0..104) |age| {
                 const cohort_pop = dem.state.males[age] + dem.state.females[age];
@@ -172,29 +170,23 @@ pub fn main() !void {
                 total_labor += cohort_pop * (econ_curves.labor_participation[age] * eff_labor_mult);
                 total_food_demand += cohort_pop * agr_curves.food_demand_profile[age];
                 total_energy += cohort_pop * econ_curves.energy_demand_profile[age];
+                total_rsc_pop += cohort_pop * rsc_curves.resource_usage_profile[age];
             }
 
             // STEP 0.5: Optional Micro-Agents (Spatial Household ECS)
             if (agent_sys) |sys| {
                 const base_e_per_capita = total_energy / @max(1.0, total_pop);
-                const agent_results = sys.step(u_mult, base_e_per_capita, temperature_anomaly);
+                const agent_results = sys.step(u_mult, base_e_per_capita, clim.state.temperature_anomaly);
                 const pop_scaling = total_pop / @as(f64, @floatFromInt(agents.NUM_HOUSEHOLDS));
                 total_energy = agent_results.total_energy * pop_scaling;
                 const total_savings_trillions = (agent_results.total_savings * pop_scaling) / units.TRILLION;
-                econ.state.industrial_capital += total_savings_trillions * 0.10;
+                econ.state.industrial_capital += total_savings_trillions * 0.01;
             }
 
-            // STEP 1.5: DICE Climate Coupling
-            const fossil_fraction: f64 = 0.8;
-            const fossil_twh = total_energy * fossil_fraction;
-            const emissions = fossil_twh * 0.0001;
-            atmospheric_carbon_gtc += emissions;
-
-            temperature_anomaly = 3.0 * @log2(@max(1.0, atmospheric_carbon_gtc / 800.0));
-            const damage_fraction = 1.0 - (1.0 / (1.0 + 0.00227 * temperature_anomaly * temperature_anomaly));
-
-            econ.state.industrial_capital *= (1.0 - damage_fraction);
-            agr.state.land_fertility *= (1.0 - damage_fraction * 0.1);
+            // STEP 1.5: DICE Climate Coupling (with natural ocean/biosphere carbon sink)
+            last_clim_out = clim.step(total_energy, 1.0);
+            econ.state.industrial_capital *= (1.0 - last_clim_out.damage_fraction);
+            agr.state.land_fertility *= (1.0 - last_clim_out.damage_fraction * 0.1);
 
             // STEP 2: Economy Step (modulated by Resource Capital Drag FCAOR)
             const effective_ic = econ.state.industrial_capital * (1.0 - rsc.state.fcaor);
@@ -214,10 +206,10 @@ pub fn main() !void {
                 .energy_twh = total_energy,
             };
 
-            // STEP 3: Resources Step (Depletion ODE and FCAOR update in World3 Real USD)
-            last_rsc_out = rsc.step(total_pop, bio.iopc_w3_usd.value, 1.0);
+            // STEP 3: Resources Step (Collision-Zone age-weighted population + World3 Real IOPC)
+            last_rsc_out = rsc.step(total_rsc_pop, bio.iopc_w3_usd.value, 1.0);
 
-            // STEP 4: Agriculture Step (Yield, Food Production, and FIOAA in World3 Real USD)
+            // STEP 4: Agriculture Step (Yield, Food, FIOAA, and conserved AL/PAL/UIL land dynamics)
             last_agr_out = agr.step(
                 total_pop,
                 bio.io_w3_usd.value,
@@ -226,6 +218,9 @@ pub fn main() !void {
                 total_food_demand,
                 1.0,
             );
+
+            // STEP 4.5: Capital Accumulation & Depreciation (reflecting FIOAA diversion + ALIC/ALSC)
+            econ.updateCapital(industrial_output_trillions, last_agr_out.fioaa, 1.0);
 
             // STEP 5: Pollution Step (3rd-Order Delay3 and Assimilation ODE)
             last_pol_out = pol.step(total_pop, last_rsc_out.pcrum, last_agr_out.aiph, last_agr_out.arable_land, 1.0);
@@ -240,12 +235,12 @@ pub fn main() !void {
             // Strict mathematical clamping to [0.0, 1.0] prevents negative population under severe famine/pollution
             for (0..104) |age| {
                 const combined_mult = food_mort[age] * poll_mort[age];
-                eff_mort_m[age] = @min(1.0, @max(0.0, base_mort_m[age] * combined_mult));
-                eff_mort_f[age] = @min(1.0, @max(0.0, base_mort_f[age] * combined_mult));
+                eff_mort_m[age] = @min(1.0, @max(0.0, vitals.base_mort_m[age] * combined_mult));
+                eff_mort_f[age] = @min(1.0, @max(0.0, vitals.base_mort_f[age] * combined_mult));
             }
 
-            // STEP 7: Demographics Step (Cohorts age up with clamped mortality)
-            dem.step(asfr, eff_mort_m, eff_mort_f);
+            // STEP 7: Demographics Step (Single-year UN-style ASFR & clamped age-specific mortality)
+            dem.step(vitals.asfr, eff_mort_m, eff_mort_f);
 
             // Safety assertion: check cohort non-negativity
             assertDemographicSafety(&dem);
@@ -260,14 +255,14 @@ pub fn main() !void {
     std.mem.doNotOptimizeAway(&pol.state);
     std.mem.doNotOptimizeAway(&agr.state);
     std.mem.doNotOptimizeAway(&fin.state);
+    std.mem.doNotOptimizeAway(&clim.state);
     std.mem.doNotOptimizeAway(&last_econ_state);
     std.mem.doNotOptimizeAway(&last_rsc_out);
     std.mem.doNotOptimizeAway(&last_pol_out);
     std.mem.doNotOptimizeAway(&last_agr_out);
     std.mem.doNotOptimizeAway(&last_fin_out);
+    std.mem.doNotOptimizeAway(&last_clim_out);
     std.mem.doNotOptimizeAway(&agent_sys);
-    std.mem.doNotOptimizeAway(&atmospheric_carbon_gtc);
-    std.mem.doNotOptimizeAway(&temperature_anomaly);
 
     const total_steps: f64 = @floatFromInt(num_simulations * years_per_sim);
     const ns_per_step = elapsed_ns / total_steps;
@@ -279,21 +274,26 @@ pub fn main() !void {
 
     try stdout.print("\nFinal Population of last run (Year 103): {d:.2} million\n", .{dem.state.total_pop / 1_000_000.0});
     try stdout.print("Final Economy Outputs:\n", .{});
-    try stdout.print("  Industrial Output: ${d:.2} Trillion\n", .{last_econ_state.industrial_output});
-    try stdout.print("  Services Output: ${d:.2} Trillion\n", .{last_econ_state.services_output});
+    try stdout.print("  Industrial Output: ${d:.2} Trillion (Capital: ${d:.2}T)\n", .{ last_econ_state.industrial_output, econ.state.industrial_capital });
+    try stdout.print("  Services Output:   ${d:.2} Trillion (Capital: ${d:.2}T)\n", .{ last_econ_state.services_output, econ.state.service_capital });
     try stdout.print("  Total Energy Demand: {d:.2} TWh\n", .{last_econ_state.energy_twh});
 
     try stdout.print("\nFinal Sector Outputs:\n", .{});
     try stdout.print("  Resources Remaining: {e:.3} (Fraction NRFR: {d:.4}, Capital Drag FCAOR: {d:.4})\n", .{ last_rsc_out.remaining_resources, last_rsc_out.nrfr, last_rsc_out.fcaor });
     try stdout.print("  Persistent Pollution: {e:.3} (Normalized PPOLX: {d:.4}, Lifetime Mult LMP: {d:.4})\n", .{ last_pol_out.ppol, last_pol_out.ppolx, last_pol_out.lmp });
     try stdout.print("  Food Produced: {d:.2} Trillion kg (Food Ratio: {d:.4}, Agricultural Capital Share FIOAA: {d:.4})\n", .{ last_agr_out.food_produced / 1.0e12, last_agr_out.food_ratio, last_agr_out.fioaa });
-    try stdout.print("  Arable Land: {d:.2} Billion ha (Agricultural Inputs per ha AIPH: ${d:.2}/ha)\n", .{ last_agr_out.arable_land / 1.0e9, last_agr_out.aiph });
+    try stdout.print("  Land Stocks (B ha): Arable {d:.3} | Pot. Arable {d:.3} | Urban {d:.4} (AIPH: ${d:.2}/ha)\n", .{
+        agr.state.arable_land / 1.0e9,
+        agr.state.potentially_arable / 1.0e9,
+        agr.state.urban_land / 1.0e9,
+        last_agr_out.aiph,
+    });
     try stdout.print("  Finance: Interest Rate: {d:.2}%, Inflation: {d:.2}%, Output Gap: {d:.2}%\n", .{ fin.state.interest_rate * 100.0, fin.state.inflation * 100.0, fin.state.output_gap * 100.0 });
     try stdout.print("  Unemployment Multiplier: {d:.4}\n", .{last_fin_out.unemployment_multiplier});
 
     try stdout.print("\nFinal Climate State:\n", .{});
-    try stdout.print("  Atmospheric Carbon: {d:.2} GtC\n", .{atmospheric_carbon_gtc});
-    try stdout.print("  Temperature Anomaly: +{d:.2} C\n", .{temperature_anomaly});
+    try stdout.print("  Atmospheric Carbon: {d:.2} GtC (Sink: {d:.2} GtC/yr)\n", .{ last_clim_out.atmospheric_carbon_gtc, last_clim_out.carbon_sink_gtc });
+    try stdout.print("  Temperature Anomaly: +{d:.2} C (Damage: {d:.2}%)\n", .{ last_clim_out.temperature_anomaly, last_clim_out.damage_fraction * 100.0 });
 
     if (agent_sys) |sys| {
         var total_employed: f64 = 0.0;

@@ -109,6 +109,73 @@ pub const Demographics = struct {
     }
 };
 
+/// Hardware-aligned single-year vital rate curves (ages 0..103+).
+pub const VitalRates = struct {
+    asfr: [104]f64 align(64),        // Age-specific fertility rate (births / female / yr)
+    base_mort_m: [104]f64 align(64), // Baseline male mortality probability by age
+    base_mort_f: [104]f64 align(64), // Baseline female mortality probability by age
+};
+
+/// Generate realistic global 2025 single-year UN WPP-style vital rates:
+/// - Maternal ASFR peaking near age 27 (TFR ~ 2.25 births/woman, active ages 15..49)
+/// - Siler / Gompertz-Makeham age-specific mortality (infant bump, youth trough,
+///   exponential late-life aging; global life expectancy e0 ~ 73 years)
+pub fn generateDefaultVitalRates() VitalRates {
+    var rates = VitalRates{
+        .asfr = [_]f64{0.0} ** 104,
+        .base_mort_m = [_]f64{0.0} ** 104,
+        .base_mort_f = [_]f64{0.0} ** 104,
+    };
+
+    // 1. Skewed maternal fertility bell (ages 15..49), normalized to global 2025 TFR = 2.25
+    var asfr_sum: f64 = 0.0;
+    for (15..50) |age| {
+        const a: f64 = @floatFromInt(age);
+        const x = a - 14.0; // shifted age > 0
+        // Gamma-like shape peaking around age 27 (x=13)
+        const raw = std.math.pow(f64, x, 3.2) * std.math.exp(-x / 4.0);
+        rates.asfr[age] = raw;
+        asfr_sum += raw;
+    }
+    const target_tfr: f64 = 2.25;
+    for (15..50) |age| {
+        rates.asfr[age] = (rates.asfr[age] / asfr_sum) * target_tfr;
+    }
+
+    // 2. Siler / Gompertz-Makeham mortality curve (ages 0..103)
+    for (0..104) |age| {
+        const a: f64 = @floatFromInt(age);
+        // Infant/early childhood component + baseline adult hazard + Gompertz senescence
+        const infant_m = 0.026 * std.math.exp(-1.1 * a);
+        const makeham_m = 0.00055;
+        const gompertz_m = 0.000042 * std.math.exp(0.089 * a);
+        const q_m = @min(0.45, @max(0.0003, infant_m + makeham_m + gompertz_m));
+
+        const infant_f = 0.022 * std.math.exp(-1.1 * a);
+        const makeham_f = 0.00035;
+        const gompertz_f = 0.000028 * std.math.exp(0.090 * a);
+        const q_f = @min(0.42, @max(0.0002, infant_f + makeham_f + gompertz_f));
+
+        rates.base_mort_m[age] = q_m;
+        rates.base_mort_f[age] = q_f;
+    }
+
+    return rates;
+}
+
+/// Compute period life expectancy at birth (e0) from a single-year mortality vector.
+pub fn computeLifeExpectancy(mort: *const [104]f64) f64 {
+    var lx: f64 = 1.0;
+    var total_person_years: f64 = 0.0;
+    for (0..104) |age| {
+        const q = @min(1.0, @max(0.0, mort[age]));
+        const next_lx = lx * (1.0 - q);
+        total_person_years += 0.5 * (lx + next_lx);
+        lx = next_lx;
+    }
+    return total_person_years;
+}
+
 test "conservation check" {
     var dem = Demographics.init();
     
@@ -133,4 +200,26 @@ test "conservation check" {
     
     // Use floating point epsilon comparison
     try std.testing.expectApproxEqAbs(expected_pop, dem.state.total_pop, 0.0001);
+}
+
+test "default UN-style vital rates produce realistic TFR and life expectancy" {
+    const rates = generateDefaultVitalRates();
+
+    var tfr: f64 = 0.0;
+    for (rates.asfr) |f| tfr += f;
+    try std.testing.expectApproxEqAbs(@as(f64, 2.25), tfr, 1e-6);
+
+    // Non-reproductive ages have zero fertility
+    try std.testing.expectEqual(@as(f64, 0.0), rates.asfr[10]);
+    try std.testing.expectEqual(@as(f64, 0.0), rates.asfr[55]);
+
+    // U-shaped human mortality: infant > youth, elderly >> prime adult
+    try std.testing.expect(rates.base_mort_m[0] > rates.base_mort_m[15]);
+    try std.testing.expect(rates.base_mort_m[85] > 20.0 * rates.base_mort_m[25]);
+    try std.testing.expect(rates.base_mort_f[65] < rates.base_mort_m[65]);
+
+    const e0_m = computeLifeExpectancy(&rates.base_mort_m);
+    const e0_f = computeLifeExpectancy(&rates.base_mort_f);
+    try std.testing.expect(e0_m > 68.0 and e0_m < 78.0);
+    try std.testing.expect(e0_f > e0_m and e0_f < 83.0);
 }

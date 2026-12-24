@@ -105,16 +105,18 @@ pub fn step5Sectors(
     base_mort_f: *const [104]f64,
     dt: f64,
 ) StepOutput {
-    // 1. Gather Demographic Totals
+    // 1. Gather Demographic Totals (Single-pass Collision-Zone vector scan)
     const total_pop = ctx.dem.state.total_pop;
     var total_labor: f64 = 0.0;
     var total_food_demand: f64 = 0.0;
     var total_energy: f64 = 0.0;
+    var total_rsc_pop: f64 = 0.0;
     for (0..104) |age| {
         const cohort_pop = ctx.dem.state.males[age] + ctx.dem.state.females[age];
         total_labor += cohort_pop * ctx.econ_curves.labor_participation[age];
         total_food_demand += cohort_pop * ctx.agr_curves.food_demand_profile[age];
         total_energy += cohort_pop * ctx.econ_curves.energy_demand_profile[age];
+        total_rsc_pop += cohort_pop * ctx.rsc_curves.resource_usage_profile[age];
     }
 
     // 2. Economy Step (gated by Resource Extraction Drag FCAOR; outputs in 2025 USD Trillions)
@@ -129,10 +131,10 @@ pub fn step5Sectors(
         units.MonetaryScale.MODERN_2025,
     );
 
-    // 3. Resources Step (World3 Real IOPC)
-    const rsc_out = ctx.rsc.step(total_pop, bio.iopc_w3_usd.value, dt);
+    // 3. Resources Step (Collision-Zone age-weighted population + World3 Real IOPC)
+    const rsc_out = ctx.rsc.step(total_rsc_pop, bio.iopc_w3_usd.value, dt);
 
-    // 4. Agriculture Step (World3 Real IO & IOPC)
+    // 4. Agriculture Step (World3 Real IO & IOPC + conserved AL/PAL/UIL dynamics)
     const agr_out = ctx.agr.step(
         total_pop,
         bio.io_w3_usd.value,
@@ -141,6 +143,9 @@ pub fn step5Sectors(
         total_food_demand,
         dt,
     );
+
+    // 4.5. Capital Evolution (FIOAA agricultural diversion + ALIC/ALSC depreciation)
+    ctx.econ.updateCapital(industrial_output, agr_out.fioaa, dt);
 
     // 5. Pollution Step
     const pol_out = ctx.pol.step(total_pop, rsc_out.pcrum, agr_out.aiph, agr_out.arable_land, dt);
