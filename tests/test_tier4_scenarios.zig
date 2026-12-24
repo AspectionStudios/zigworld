@@ -120,9 +120,11 @@ test "T4.3 Scenario 3 - Acute Toxic Pollution Crisis with Delayed Mortality Spik
 test "T4.4 Scenario 4 - Famine & Caloric Deprivation Collapse" {
     var ctx = h.SimulationContext.init();
 
-    // Trigger agricultural collapse: severe land degradation
-    ctx.agr.state.land_fertility = 50.0; // Normal is 600.0
+    // Trigger genuine agricultural & biophysical collapse (~80% arable/yield shock + constrained capital)
+    ctx.agr.state.arable_land = 0.18e9; // 80% loss of productive arable land
+    ctx.agr.state.land_fertility = 50.0; // Severe soil degradation (Normal is 600.0)
     ctx.agr.state.agricultural_inputs = 1.0e8;
+    ctx.econ.state.industrial_capital = 10.0; // Capital-constrained crisis economy
 
     var asfr = [_]f64{0.0} ** 104;
     for (15..50) |i| asfr[i] = 0.02;

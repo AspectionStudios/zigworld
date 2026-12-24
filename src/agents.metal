@@ -6,9 +6,10 @@ kernel void updateAgents(
     device float* y_pos [[ buffer(1) ]],
     device const float* vulnerability [[ buffer(2) ]],
     constant float& temp_anomaly [[ buffer(3) ]],
+    constant uint& count [[ buffer(4) ]],
     uint id [[ thread_position_in_grid ]]
 ) {
-    if (id >= 10000) return;
+    if (id >= count) return;
     
     float y = y_pos[id];
     float x = x_pos[id];

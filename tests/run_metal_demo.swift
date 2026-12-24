@@ -56,6 +56,7 @@ func main() {
         let vulnBuffer = device.makeBuffer(bytes: &vuln, length: MemoryLayout<Float>.stride * NUM_AGENTS, options: .storageModeShared)
         
         var tempAnomaly: Float = 1.84
+        var agentCount: UInt32 = UInt32(NUM_AGENTS)
         
         let startTime = CFAbsoluteTimeGetCurrent()
         
@@ -68,6 +69,7 @@ func main() {
         computeEncoder.setBuffer(yBuffer, offset: 0, index: 1)
         computeEncoder.setBuffer(vulnBuffer, offset: 0, index: 2)
         computeEncoder.setBytes(&tempAnomaly, length: MemoryLayout<Float>.stride, index: 3)
+        computeEncoder.setBytes(&agentCount, length: MemoryLayout<UInt32>.stride, index: 4)
         
         let gridSize = MTLSizeMake(NUM_AGENTS, 1, 1)
         var threadGroupSize = pipelineState.maxTotalThreadsPerThreadgroup

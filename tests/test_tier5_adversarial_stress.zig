@@ -1,9 +1,10 @@
 const std = @import("std");
-const population = @import("src/population_padded.zig");
-const economy = @import("src/economy.zig");
-const resources = @import("src/resources.zig");
-const pollution = @import("src/pollution.zig");
-const agriculture = @import("src/agriculture.zig");
+const zw = @import("zigworld");
+const population = zw.population;
+const economy = zw.economy;
+const resources = zw.resources;
+const pollution = zw.pollution;
+const agriculture = zw.agriculture;
 
 const Demographics = population.Demographics;
 const EconomyEngine = economy.EconomyEngine;
