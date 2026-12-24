@@ -1,0 +1,23 @@
+# Zig build artifacts
+.zig-cache/
+zig-cache/
+zig-out/
+*.o
+*.obj
+*.pdb
+*.lib
+*.a
+*.exe
+main_padded
+monte_carlo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
