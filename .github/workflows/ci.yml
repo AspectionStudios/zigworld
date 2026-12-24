@@ -56,6 +56,12 @@ jobs:
             echo "ERROR: monte_carlo output contained NaN or Inf"
             exit 1
           fi
+          BT_OUT=$(./zig-out/bin/backtest${BIN_EXT})
+          echo "${BT_OUT}"
+          if echo "${BT_OUT}" | grep -E -q -i '\b(nan|inf)\b'; then
+            echo "ERROR: backtest output contained NaN or Inf"
+            exit 1
+          fi
 
       - name: Cross-compile Apple Silicon macOS target (ReleaseFast)
         if: matrix.os == 'ubuntu-latest'

@@ -53,6 +53,20 @@ pub fn build(b: *std.Build) void {
     const run_mc_step = b.step("run-mc", "Run the multi-core Monte Carlo ensemble");
     run_mc_step.dependOn(&run_mc_cmd.step);
 
+    // Tier 2 Empirical Backtest executable (apples-to-apples vs PyWorld4 on UN WPP2024)
+    const bt_exe = b.addExecutable(.{
+        .name = "backtest",
+        .root_source_file = b.path("src/backtest.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    b.installArtifact(bt_exe);
+
+    const run_bt_cmd = b.addRunArtifact(bt_exe);
+    run_bt_cmd.step.dependOn(b.getInstallStep());
+    const run_bt_step = b.step("run-backtest", "Run empirical UN WPP2024 held-out backtest vs PyWorld4");
+    run_bt_step.dependOn(&run_bt_cmd.step);
+
     // Unit tests (all live modules via src/root.zig + src/monte_carlo.zig)
     const lib_unit_tests = b.addTest(.{
         .root_source_file = b.path("src/root.zig"),
@@ -94,6 +108,14 @@ pub fn build(b: *std.Build) void {
     pr2_tests.root_module.addImport("zigworld", zigworld_mod);
     const run_pr2_tests = b.addRunArtifact(pr2_tests);
 
+    const empirical_tests = b.addTest(.{
+        .root_source_file = b.path("tests/test_tier2_empirical.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    empirical_tests.root_module.addImport("zigworld", zigworld_mod);
+    const run_empirical_tests = b.addRunArtifact(empirical_tests);
+
     // Tier 5 Adversarial Suite
     const tier5_tests = b.addTest(.{
         .root_source_file = b.path("tests/test_tier5_adversarial.zig"),
@@ -103,11 +125,12 @@ pub fn build(b: *std.Build) void {
     tier5_tests.root_module.addImport("zigworld", zigworld_mod);
     const run_tier5_tests = b.addRunArtifact(tier5_tests);
 
-    const test_step = b.step("test", "Run all unit, E2E (Tiers 1-4), regression, and Tier 5 tests");
+    const test_step = b.step("test", "Run all unit, E2E (Tiers 1-4), empirical, regression, and Tier 5 tests");
     test_step.dependOn(&run_lib_unit_tests.step);
     test_step.dependOn(&run_mc_unit_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_pr1_tests.step);
     test_step.dependOn(&run_pr2_tests.step);
+    test_step.dependOn(&run_empirical_tests.step);
     test_step.dependOn(&run_tier5_tests.step);
 }
