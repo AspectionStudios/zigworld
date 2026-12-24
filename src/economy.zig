@@ -13,6 +13,12 @@ pub const EconomyCurves = struct {
 pub const EconomyEngine = struct {
     state: EconomyState,
 
+    // World3 capital lifetime and allocation constants
+    pub const ALIC: f64 = 14.0; // Average lifetime of industrial capital (years)
+    pub const ALSC: f64 = 20.0; // Average lifetime of service capital (years)
+    pub const FIOAC: f64 = 0.55; // Fraction of industrial output allocated to consumption
+    pub const FIOAS: f64 = 0.18; // Fraction of industrial output allocated to services capital
+
     pub fn step(self: *@This(), males: *const [104]f64, females: *const [104]f64, curves: *const EconomyCurves) struct {
         industrial_output: f64,
         services_output: f64,
@@ -40,6 +46,35 @@ pub const EconomyEngine = struct {
             .services_output = services_output,
             .energy_twh = total_energy,
         };
+    }
+
+    /// Update industrial and service capital stocks (in USD Trillions) with World3 investment,
+    /// FIOAA agricultural capital diversion, and ALIC/ALSC depreciation.
+    /// Preserves EconomyState's 2-field POD layout.
+    pub fn updateCapital(self: *@This(), industrial_output_trillions: f64, fioaa: f64, dt: f64) void {
+        const safe_io = if (std.math.isNan(industrial_output_trillions) or std.math.isInf(industrial_output_trillions))
+            0.0
+        else
+            @max(0.0, industrial_output_trillions);
+        const safe_fioaa = if (std.math.isNan(fioaa) or std.math.isInf(fioaa))
+            0.0
+        else
+            @max(0.0, @min(0.45, fioaa));
+        const safe_dt = if (std.math.isNan(dt) or std.math.isInf(dt)) 0.0 else @max(0.0, dt);
+
+        const current_ic = @max(0.0, self.state.industrial_capital);
+        const current_sc = @max(0.0, self.state.service_capital);
+
+        // Residual industrial reinvestment after consumption (FIOAC), services (FIOAS), and agriculture (FIOAA)
+        const fioai = @max(0.0, 1.0 - FIOAC - FIOAS - safe_fioaa);
+        const icir = safe_io * fioai;
+        const icdr = current_ic / ALIC;
+        self.state.industrial_capital = @max(0.0, current_ic + safe_dt * (icir - icdr));
+
+        // Service capital investment & depreciation
+        const scir = safe_io * FIOAS;
+        const scdr = current_sc / ALSC;
+        self.state.service_capital = @max(0.0, current_sc + safe_dt * (scir - scdr));
     }
 };
 
@@ -74,4 +109,24 @@ pub fn generateDefaultCurves() EconomyCurves {
     }
     
     return curves;
+}
+
+test "EconomyEngine: updateCapital reflects FIOAA diversion and ALIC/ALSC depreciation" {
+    var econ_normal = EconomyEngine{ .state = .{ .industrial_capital = 100.0, .service_capital = 120.0 } };
+    var econ_famine = EconomyEngine{ .state = .{ .industrial_capital = 100.0, .service_capital = 120.0 } };
+
+    // Under normal FIOAA = 0.05, industrial reinvestment outpaces depreciation
+    econ_normal.updateCapital(40.0, 0.05, 1.0);
+    // Under famine FIOAA = 0.35, agriculture diverts capital so industrial capital contracts
+    econ_famine.updateCapital(40.0, 0.35, 1.0);
+
+    try std.testing.expect(econ_normal.state.industrial_capital > 100.0);
+    try std.testing.expect(econ_famine.state.industrial_capital < 100.0);
+    try std.testing.expect(econ_normal.state.service_capital > 120.0);
+
+    // Zero output causes clean depreciation without negative values or NaN
+    var econ_zero = EconomyEngine{ .state = .{ .industrial_capital = 10.0, .service_capital = 10.0 } };
+    for (0..100) |_| econ_zero.updateCapital(0.0, 0.10, 1.0);
+    try std.testing.expect(econ_zero.state.industrial_capital >= 0.0 and econ_zero.state.industrial_capital < 1.0);
+    try std.testing.expect(econ_zero.state.service_capital >= 0.0 and econ_zero.state.service_capital < 1.0);
 }

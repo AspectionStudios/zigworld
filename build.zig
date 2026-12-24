@@ -77,7 +77,7 @@ pub fn build(b: *std.Build) void {
     e2e_tests.root_module.addImport("zigworld", zigworld_mod);
     const run_e2e_tests = b.addRunArtifact(e2e_tests);
 
-    // PR1 Regression Suite
+    // PR1 & PR2 Regression Suites
     const pr1_tests = b.addTest(.{
         .root_source_file = b.path("tests/test_regression_pr1.zig"),
         .target = target,
@@ -85,6 +85,14 @@ pub fn build(b: *std.Build) void {
     });
     pr1_tests.root_module.addImport("zigworld", zigworld_mod);
     const run_pr1_tests = b.addRunArtifact(pr1_tests);
+
+    const pr2_tests = b.addTest(.{
+        .root_source_file = b.path("tests/test_regression_pr2.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pr2_tests.root_module.addImport("zigworld", zigworld_mod);
+    const run_pr2_tests = b.addRunArtifact(pr2_tests);
 
     // Tier 5 Adversarial Suite
     const tier5_tests = b.addTest(.{
@@ -100,5 +108,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mc_unit_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_pr1_tests.step);
+    test_step.dependOn(&run_pr2_tests.step);
     test_step.dependOn(&run_tier5_tests.step);
 }

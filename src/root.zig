@@ -7,6 +7,7 @@ pub const resources = @import("resources.zig");
 pub const pollution = @import("pollution.zig");
 pub const agriculture = @import("agriculture.zig");
 pub const finance = @import("finance.zig");
+pub const climate = @import("climate.zig");
 pub const agents = @import("agents.zig");
 pub const calibration = @import("calibration.zig");
 
@@ -18,5 +19,6 @@ test {
     _ = pollution;
     _ = agriculture;
     _ = finance;
+    _ = climate;
     _ = agents;
 }

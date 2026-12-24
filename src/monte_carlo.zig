@@ -6,6 +6,7 @@ const resources = @import("resources.zig");
 const pollution = @import("pollution.zig");
 const agriculture = @import("agriculture.zig");
 const finance = @import("finance.zig");
+const climate = @import("climate.zig");
 const agents = @import("agents.zig");
 
 const Demographics = population.Demographics;
@@ -14,13 +15,16 @@ const ResourceEngine = resources.ResourceEngine;
 const PollutionEngine = pollution.PollutionEngine;
 const AgricultureEngine = agriculture.AgricultureEngine;
 const FinanceEngine = finance.FinanceEngine;
+const ClimateEngine = climate.ClimateEngine;
 
 pub const SimResult = struct {
     final_pop: f64,
     final_temp: f64,
     final_ic: f64,
+    final_sc: f64,
     final_nrfr: f64,
     final_aiph: f64,
+    peak_aiph: f64,
     final_ppolx: f64,
 };
 
@@ -37,7 +41,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
     const pol_curves = pollution.generateDefaultCurves();
     const agr_curves = agriculture.generateDefaultCurves();
     const fin_curves = finance.generateDefaultCurves();
-    _ = rsc_curves;
+    const vitals = population.generateDefaultVitalRates();
 
     var dem = Demographics.init();
     var econ = EconomyEngine{
@@ -50,6 +54,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
     var pol = PollutionEngine.init();
     var agr = AgricultureEngine.init();
     var fin = FinanceEngine.init();
+    var clim = ClimateEngine.init(calib.atmospheric_carbon_gtc, calib.temperature_anomaly);
 
     // Reuse worker-owned agent buffer in-place when agent mode is enabled
     if (agent_sys) |sys| {
@@ -60,16 +65,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
         }
     }
 
-    var atmospheric_carbon_gtc: f64 = calib.atmospheric_carbon_gtc;
-    var temperature_anomaly: f64 = calib.temperature_anomaly;
-
     dem.loadInitialData(calib.init_m, calib.init_f);
-
-    var asfr = [_]f64{0.0} ** 104;
-    for (15..50) |i| asfr[i] = 0.05;
-
-    const base_mort_m = [_]f64{0.01} ** 104;
-    const base_mort_f = [_]f64{0.01} ** 104;
 
     const initial_econ = econ.step(&dem.state.males, &dem.state.females, &econ_curves);
     const initial_bio = units.toBiophysicalInputs(
@@ -77,7 +73,8 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
         dem.state.total_pop,
         monetary_scale,
     );
-    var last_rsc_out = rsc.step(dem.state.total_pop, initial_bio.iopc_w3_usd.value, 1.0);
+    const initial_rsc_pop = ResourceEngine.calculateEffectivePopulation(&dem.state.males, &dem.state.females, &rsc_curves);
+    var last_rsc_out = rsc.step(initial_rsc_pop, initial_bio.iopc_w3_usd.value, 1.0);
     var last_pol_out = pol.step(dem.state.total_pop, last_rsc_out.pcrum, 5.0, 0.9e9, 1.0);
     var last_agr_out = agr.step(
         dem.state.total_pop,
@@ -88,6 +85,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
         1.0,
     );
     var last_fin_out = fin.step();
+    var peak_aiph: f64 = last_agr_out.aiph;
 
     for (0..103) |_| {
         last_fin_out = fin.step();
@@ -97,6 +95,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
         var total_labor: f64 = 0.0;
         var total_food_demand: f64 = 0.0;
         var total_energy: f64 = 0.0;
+        var total_rsc_pop: f64 = 0.0;
 
         for (0..104) |age| {
             const cohort_pop = dem.state.males[age] + dem.state.females[age];
@@ -107,28 +106,21 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
             total_labor += cohort_pop * (econ_curves.labor_participation[age] * eff_labor_mult);
             total_food_demand += cohort_pop * agr_curves.food_demand_profile[age];
             total_energy += cohort_pop * econ_curves.energy_demand_profile[age];
+            total_rsc_pop += cohort_pop * rsc_curves.resource_usage_profile[age];
         }
 
         if (agent_sys) |sys| {
             const base_e_per_capita = total_energy / @max(1.0, total_pop);
-            const agent_results = sys.step(u_mult, base_e_per_capita, temperature_anomaly);
+            const agent_results = sys.step(u_mult, base_e_per_capita, clim.state.temperature_anomaly);
             const pop_scaling = total_pop / @as(f64, @floatFromInt(agents.NUM_HOUSEHOLDS));
             total_energy = agent_results.total_energy * pop_scaling;
             const total_savings_trillions = (agent_results.total_savings * pop_scaling) / units.TRILLION;
-            econ.state.industrial_capital += total_savings_trillions * 0.10;
+            econ.state.industrial_capital += total_savings_trillions * 0.01;
         }
 
-        const fossil_fraction: f64 = 0.8;
-        const fossil_twh = total_energy * fossil_fraction;
-
-        const emissions = fossil_twh * 0.0001;
-        atmospheric_carbon_gtc += emissions;
-
-        temperature_anomaly = 3.0 * @log2(@max(1.0, atmospheric_carbon_gtc / 800.0));
-        const damage_fraction = 1.0 - (1.0 / (1.0 + 0.00227 * temperature_anomaly * temperature_anomaly));
-
-        econ.state.industrial_capital *= (1.0 - damage_fraction);
-        agr.state.land_fertility *= (1.0 - damage_fraction * 0.1);
+        const clim_out = clim.step(total_energy, 1.0);
+        econ.state.industrial_capital *= (1.0 - clim_out.damage_fraction);
+        agr.state.land_fertility *= (1.0 - clim_out.damage_fraction * 0.1);
 
         const effective_ic = econ.state.industrial_capital * (1.0 - rsc.state.fcaor);
         const industrial_output_trillions = (@max(0.0, effective_ic) * 0.13184) * (total_labor / 1_000_000_000.0);
@@ -140,7 +132,7 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
             monetary_scale,
         );
 
-        last_rsc_out = rsc.step(total_pop, bio.iopc_w3_usd.value, 1.0);
+        last_rsc_out = rsc.step(total_rsc_pop, bio.iopc_w3_usd.value, 1.0);
         last_agr_out = agr.step(
             total_pop,
             bio.io_w3_usd.value,
@@ -149,6 +141,8 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
             total_food_demand,
             1.0,
         );
+        if (last_agr_out.aiph > peak_aiph) peak_aiph = last_agr_out.aiph;
+        econ.updateCapital(industrial_output_trillions, last_agr_out.fioaa, 1.0);
         last_pol_out = pol.step(total_pop, last_rsc_out.pcrum, last_agr_out.aiph, last_agr_out.arable_land, 1.0);
 
         const food_mort = AgricultureEngine.calculateMortalityMultiplier(last_agr_out.food_ratio, &agr_curves.starvation_vulnerability);
@@ -159,11 +153,11 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
 
         for (0..104) |age| {
             const combined_mult = food_mort[age] * poll_mort[age];
-            eff_mort_m[age] = @min(1.0, @max(0.0, base_mort_m[age] * combined_mult));
-            eff_mort_f[age] = @min(1.0, @max(0.0, base_mort_f[age] * combined_mult));
+            eff_mort_m[age] = @min(1.0, @max(0.0, vitals.base_mort_m[age] * combined_mult));
+            eff_mort_f[age] = @min(1.0, @max(0.0, vitals.base_mort_f[age] * combined_mult));
         }
 
-        dem.step(asfr, eff_mort_m, eff_mort_f);
+        dem.step(vitals.asfr, eff_mort_m, eff_mort_f);
     }
 
     // Prevent DCE
@@ -171,10 +165,12 @@ pub fn runSimulation(prng: *std.Random, agent_sys: ?*agents.AgentSystem) SimResu
 
     return SimResult{
         .final_pop = dem.state.total_pop,
-        .final_temp = temperature_anomaly,
+        .final_temp = clim.state.temperature_anomaly,
         .final_ic = econ.state.industrial_capital,
+        .final_sc = econ.state.service_capital,
         .final_nrfr = last_rsc_out.nrfr,
         .final_aiph = last_agr_out.aiph,
+        .peak_aiph = peak_aiph,
         .final_ppolx = last_pol_out.ppolx,
     };
 }
@@ -183,6 +179,7 @@ const WorkerResult = struct {
     sum_pop: f64 = 0.0,
     sum_temp: f64 = 0.0,
     sum_ic: f64 = 0.0,
+    sum_sc: f64 = 0.0,
     sum_nrfr: f64 = 0.0,
 };
 
@@ -203,6 +200,7 @@ fn worker(runs: usize, seed: u64, use_agents: bool, out: *WorkerResult) void {
         acc.sum_pop += res.final_pop;
         acc.sum_temp += res.final_temp;
         acc.sum_ic += res.final_ic;
+        acc.sum_sc += res.final_sc;
         acc.sum_nrfr += res.final_nrfr;
     }
     out.* = acc;
@@ -264,6 +262,7 @@ pub fn main() !void {
         total.sum_pop += results[i].sum_pop;
         total.sum_temp += results[i].sum_temp;
         total.sum_ic += results[i].sum_ic;
+        total.sum_sc += results[i].sum_sc;
         total.sum_nrfr += results[i].sum_nrfr;
     }
 
@@ -277,20 +276,23 @@ pub fn main() !void {
     try stdout.print("Average Final Population: {d:.2} million\n", .{ (total.sum_pop / n_f) / 1_000_000.0 });
     try stdout.print("Average Final Temperature Anomaly: +{d:.2} C\n", .{total.sum_temp / n_f});
     try stdout.print("Average Final Industrial Capital: ${d:.2} Trillion\n", .{total.sum_ic / n_f});
+    try stdout.print("Average Final Service Capital:    ${d:.2} Trillion\n", .{total.sum_sc / n_f});
     try stdout.print("Average Final Resource Fraction (NRFR): {d:.4}\n", .{total.sum_nrfr / n_f});
 }
 
-test "monte_carlo: single simulation depletes resources and avoids unit collapse" {
+test "monte_carlo: single simulation depletes resources, evolves capital, and avoids unit collapse" {
     var prng_engine = std.Random.DefaultPrng.init(42);
     var rng = prng_engine.random();
     const res = runSimulation(&rng, null);
 
-    try std.testing.expect(!std.math.isNan(res.final_pop) and res.final_pop > 0.0);
+    try std.testing.expect(!std.math.isNan(res.final_pop) and res.final_pop > 1.0e9);
     try std.testing.expect(!std.math.isNan(res.final_temp));
-    // With typed units fixed, resources actually deplete meaningfully over 103 years
+    // Resources deplete meaningfully over 103 years
     try std.testing.expect(res.final_nrfr < 0.80);
-    // Agriculture receives real capital rather than collapsing to $0.10/ha
-    try std.testing.expect(res.final_aiph > 1.0);
-    // No half-deflation pollution explosion (was PPOLX ~511 in broken half-deflation)
+    // Service capital actually evolved (not frozen at Year-0 calib.service_capital)
+    try std.testing.expect(@abs(res.final_sc - @import("calibration.zig").calib.service_capital) > 1.0);
+    // Agriculture receives real mid-century capital rather than collapsing to $0.10/ha
+    try std.testing.expect(res.peak_aiph > 50.0);
+    // No half-deflation pollution explosion
     try std.testing.expect(res.final_ppolx < 50.0);
 }
