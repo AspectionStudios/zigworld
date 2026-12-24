@@ -1,10 +1,22 @@
-const std = @import("std");
-const testing = std.testing;
+//! PyWorld5 (Zigworld) library root — exports all live simulation sectors and unit contracts.
 
-export fn add(a: i32, b: i32) i32 {
-    return a + b;
-}
+pub const units = @import("units.zig");
+pub const population = @import("population_padded.zig");
+pub const economy = @import("economy.zig");
+pub const resources = @import("resources.zig");
+pub const pollution = @import("pollution.zig");
+pub const agriculture = @import("agriculture.zig");
+pub const finance = @import("finance.zig");
+pub const agents = @import("agents.zig");
+pub const calibration = @import("calibration.zig");
 
-test "basic add functionality" {
-    try testing.expect(add(3, 7) == 10);
+test {
+    _ = units;
+    _ = population;
+    _ = economy;
+    _ = resources;
+    _ = pollution;
+    _ = agriculture;
+    _ = finance;
+    _ = agents;
 }

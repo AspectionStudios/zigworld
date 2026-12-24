@@ -1,5 +1,5 @@
 const std = @import("std");
-const resources = @import("src/resources.zig");
+const resources = @import("zigworld").resources;
 
 const ResourceEngine = resources.ResourceEngine;
 const ResourceState = resources.ResourceState;
