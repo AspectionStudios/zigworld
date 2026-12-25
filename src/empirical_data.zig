@@ -162,7 +162,7 @@ fn parseFloatOrNan(token: []const u8) f64 {
 
 pub const EmpiricalDataset = struct {
     pyramids: [WPP_NUM_YEARS]WppPyramid, // indexed by (year - 1950)
-    rows: [EMP_NUM_YEARS]EmpiricalRow,   // indexed by (year - 1960)
+    rows: [EMP_NUM_YEARS]EmpiricalRow, // indexed by (year - 1960)
 
     /// Load and disaggregate all embedded UN WPP2024 pyramids (1950..2030) and empirical
     /// annual time series (1960..2026) directly on heap (returns caller-owned pointer).

@@ -3,7 +3,7 @@ const std = @import("std");
 /// DICE-style planetary carbon cycle and climate damage sector (POD, zero-allocation).
 pub const ClimateState = struct {
     atmospheric_carbon_gtc: f64, // Atmospheric carbon stock (GtC; ~800 GtC in 2025, ~590 GtC pre-industrial)
-    temperature_anomaly: f64,    // Warming anomaly (deg C relative to reference carbon baseline)
+    temperature_anomaly: f64, // Warming anomaly (deg C relative to reference carbon baseline)
 };
 
 pub const ClimateOutput = struct {
@@ -15,19 +15,18 @@ pub const ClimateOutput = struct {
 };
 
 pub inline fn sanitizeNonNegative(val: f64) f64 {
-    if (std.math.isNan(val) or std.math.isInf(val)) return 0.0;
-    return @max(0.0, val);
+    return if (val > 0.0 and val < std.math.inf(f64)) val else 0.0;
 }
 
 pub const ClimateEngine = struct {
     state: ClimateState,
 
     pub const PREINDUSTRIAL_GTC: f64 = 590.0; // ~280 ppm CO2 equilibrium
-    pub const REF_2025_GTC: f64 = 800.0;      // 2025 reference baseline for incremental anomaly
+    pub const REF_2025_GTC: f64 = 800.0; // 2025 reference baseline for incremental anomaly
     pub const CLIMATE_SENSITIVITY: f64 = 3.0; // Equilibrium warming per CO2 doubling (deg C)
-    pub const FOSSIL_FRACTION: f64 = 0.80;    // Share of energy from fossil fuels
+    pub const FOSSIL_FRACTION: f64 = 0.80; // Share of energy from fossil fuels
     pub const GTC_PER_FOSSIL_TWH: f64 = 0.0001; // ~9.7 GtC/yr at ~97,000 fossil TWh
-    pub const SINK_DECAY_RATE: f64 = 0.015;   // Natural ocean + biosphere uptake rate (yr^-1 of excess > 590 GtC)
+    pub const SINK_DECAY_RATE: f64 = 0.015; // Natural ocean + biosphere uptake rate (yr^-1 of excess > 590 GtC)
     pub const DICE_DAMAGE_COEFF: f64 = 0.00227; // Nordhaus quadratic damage coefficient
 
     pub fn init(initial_carbon_gtc: f64, initial_temp: f64) ClimateEngine {
