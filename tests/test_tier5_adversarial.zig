@@ -479,4 +479,3 @@ test "Adversarial: Zero Heap Allocation Invariant and Micro-Benchmark" {
 test {
     _ = @import("test_tier5_adversarial_stress.zig");
 }
-

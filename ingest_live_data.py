@@ -5,8 +5,8 @@ import math
 
 def fetch_data():
     data = {
-        "industrial_capital": 59.2,
-        "service_capital": 71.7,
+        "industrial_capital": 79.860961,
+        "service_capital": 97.352847,
         "atmospheric_carbon_gtc": 800.0,
         "temperature_anomaly": 0.0,
         "init_m": [39497235.0] * 104,
@@ -16,13 +16,16 @@ def fetch_data():
     print("Fetching World Bank Population data (SP.POP.TOTL)...")
     pop = 8215424893.0 # Fallback default
     try:
-        url = "http://api.worldbank.org/v2/country/WLD/indicator/SP.POP.TOTL?format=json"
+        url = "https://api.worldbank.org/v2/country/WLD/indicator/SP.POP.TOTL?format=json"
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req, timeout=5) as response:
             res = json.loads(response.read())
-            if res and len(res) > 1 and res[1] and res[1][0]['value'] is not None:
-                pop = float(res[1][0]['value'])
-                print(f"Success! Fetched global Population: {pop:,.0f}")
+            if res and len(res) > 1 and res[1]:
+                for entry in res[1]:
+                    if entry.get('value') is not None:
+                        pop = float(entry['value'])
+                        print(f"Success! Fetched global Population: {pop:,.0f}")
+                        break
     except Exception as e:
         print(f"API fetch failed: {e}. Falling back to default structural values.")
 
@@ -71,22 +74,33 @@ def fetch_data():
     
     total_labor_b = total_labor / 1e9
 
-    print("Fetching World Bank GDP data (NY.GDP.MKTP.CD)...")
+    # World Bank NY.GDP.MKTP.KD (~$99.88T constant 2015 USD) includes ~4.0% Agriculture;
+    # Industry ($31.50T) + Services ($64.40T) = $95.90T (~96.0% non-agricultural GDP).
+    FALLBACK_TOTAL_GDP_T = 99.88
+    TARGET_IO_SHARE = 31.50 / FALLBACK_TOTAL_GDP_T
+    TARGET_SO_SHARE = 64.40 / FALLBACK_TOTAL_GDP_T
+    gdp_usd = FALLBACK_TOTAL_GDP_T * 1e12  # Fallback constant 2015-USD total global GDP
+
+    print("Fetching World Bank constant-2015-USD GDP data (NY.GDP.MKTP.KD)...")
     try:
-        url = "http://api.worldbank.org/v2/country/WLD/indicator/NY.GDP.MKTP.CD?format=json"
+        url = "https://api.worldbank.org/v2/country/WLD/indicator/NY.GDP.MKTP.KD?format=json"
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req, timeout=5) as response:
             res = json.loads(response.read())
-            if res and len(res) > 1 and res[1] and res[1][0]['value'] is not None:
-                gdp_usd = float(res[1][0]['value'])
-                print(f"Success! Fetched global GDP: ${gdp_usd:,.2f}")
-                industrial_gdp_t = (gdp_usd * 0.33) / 1e12
-                services_gdp_t = (gdp_usd * 0.67) / 1e12
-                # Reverse engineering capital using exact effective labor
-                data["industrial_capital"] = industrial_gdp_t / (0.13184 * total_labor_b)
-                data["service_capital"] = services_gdp_t / (0.22111 * total_labor_b)
+            if res and len(res) > 1 and res[1]:
+                for entry in res[1]:
+                    if entry.get('value') is not None:
+                        gdp_usd = float(entry['value'])
+                        print(f"Success! Fetched global constant-2015-USD GDP: ${gdp_usd:,.2f}")
+                        break
     except Exception as e:
-        print(f"API fetch failed: {e}. Falling back to default structural values.")
+        print(f"API fetch failed: {e}. Falling back to calibrated baseline GDP (${gdp_usd/1e12:.2f}T).")
+
+    industrial_gdp_t = (gdp_usd * TARGET_IO_SHARE) / 1e12
+    services_gdp_t = (gdp_usd * TARGET_SO_SHARE) / 1e12
+    # Reverse engineering capital using exact effective labor
+    data["industrial_capital"] = industrial_gdp_t / (0.13184 * total_labor_b)
+    data["service_capital"] = services_gdp_t / (0.22111 * total_labor_b)
 
     output_path = "src/calibration.zig"
     

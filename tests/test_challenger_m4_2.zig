@@ -131,7 +131,7 @@ test "Challenger Anti-DCE: Runtime scales linearly with iteration count" {
 // TEST 2: Anti-DCE Oracle: Changing initial population changes all downstream sector outputs
 test "Challenger Anti-DCE: State perturbation changes outputs" {
     const res_baseline = runSimulation(50, 38_461_538.46, 0.05, 1.0e12); // ~8 Billion
-    const res_halved = runSimulation(50, 19_230_769.23, 0.05, 1.0e12);   // ~4 Billion
+    const res_halved = runSimulation(50, 19_230_769.23, 0.05, 1.0e12); // ~4 Billion
 
     // Final population must be strictly different
     try std.testing.expect(res_baseline.final_pop != res_halved.final_pop);

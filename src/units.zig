@@ -14,7 +14,6 @@ const std = @import("std");
 ///
 /// Converting atomically via `toBiophysicalInputs` enforces dimensional consistency across
 /// Resources, Agriculture, and Pollution at zero runtime overhead (single-field f64 PODs).
-
 pub const TRILLION: f64 = 1_000_000_000_000.0;
 
 pub const UsdTrillions = struct {

@@ -94,3 +94,40 @@ test "PR2 Physics: UN-style vital rates produce sustainable demographic evolutio
     try std.testing.expect(peak_pop > 8.5e9);
     try std.testing.expect(ctx.dem.state.total_pop > 2.0e9);
 }
+
+test "PR2 Physics: fused Agriculture mortalityParams matches calculateMortalityMultiplier bit-for-bit" {
+    const curves = zw.agriculture.generateDefaultCurves();
+    const ratios = [_]f64{
+        0.0,               0.01,               0.02, 0.25, 0.50, 0.99,
+        1.0,               1.50,               3.0,  5.0,  10.0, std.math.nan(f64),
+        std.math.inf(f64), -std.math.inf(f64), -2.0,
+    };
+
+    for (ratios) |fr| {
+        const ref = zw.agriculture.AgricultureEngine.calculateMortalityMultiplier(fr, &curves.starvation_vulnerability);
+        const params = zw.agriculture.AgricultureEngine.mortalityParams(fr);
+        for (0..104) |a| {
+            const fused = if (params.is_famine)
+                @max(1.0, 1.0 + @max(0.0, curves.starvation_vulnerability[a]) * params.value)
+            else
+                params.value;
+            try std.testing.expectEqual(ref[a], fused);
+        }
+    }
+}
+
+test "PR2 Physics: all 7-sector POD layouts preserve zero-heap L1 cache contract" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(zw.economy.EconomyState));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(zw.resources.ResourceState));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(zw.pollution.PollutionState));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(zw.agriculture.AgricultureState));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(zw.finance.FinanceState));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(zw.climate.ClimateState));
+
+    const core5_bytes = @sizeOf(zw.population.PopulationState) +
+        @sizeOf(zw.economy.EconomyState) +
+        @sizeOf(zw.resources.ResourceState) +
+        @sizeOf(zw.pollution.PollutionState) +
+        @sizeOf(zw.agriculture.AgricultureState);
+    try std.testing.expect(core5_bytes <= 1856);
+}

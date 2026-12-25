@@ -3,30 +3,30 @@ const std = @import("std");
 /// The state of the Agriculture sector (PROJECT.md § Interface Contracts).
 /// Plain Old Data (POD) struct: 48 bytes, natural alignment 8 (fits within a single 64-byte L1 cache line).
 pub const AgricultureState = struct {
-    arable_land: f64,          // ha (Initial: 0.9e9)
-    potentially_arable: f64,   // ha (Initial: 2.3e9)
-    urban_land: f64,           // ha (Initial: 8.2e6)
-    land_fertility: f64,       // kg/(ha-yr) (Initial: 600.0)
-    agricultural_inputs: f64,  // $/yr (Initial: 5.0e9)
+    arable_land: f64, // ha (Initial: 0.9e9)
+    potentially_arable: f64, // ha (Initial: 2.3e9)
+    urban_land: f64, // ha (Initial: 8.2e6)
+    land_fertility: f64, // kg/(ha-yr) (Initial: 600.0)
+    agricultural_inputs: f64, // $/yr (Initial: 5.0e9)
     perceived_food_ratio: f64, // Initial: 1.0 (smoothed food availability ratio)
 };
 
 /// Hardware-aligned age-specific food demand and starvation vulnerability profiles (PROJECT.md § Interface Contracts).
 /// Padded to exactly 104 f64 elements each (832 bytes each = 13 x 64-byte L1 cache lines, align(64)).
 pub const AgricultureCurves = struct {
-    food_demand_profile: [104]f64 align(64),      // kg/person-yr (infants: 80, adults: 230)
+    food_demand_profile: [104]f64 align(64), // kg/person-yr (infants: 80, adults: 230)
     starvation_vulnerability: [104]f64 align(64), // age-specific famine susceptibility
 };
 
 /// Step output returned by value (PROJECT.md § Interface Contracts).
 /// POD struct: 48 bytes, natural alignment 8 (fits within a single 64-byte cache line).
 pub const AgricultureOutput = struct {
-    food_produced: f64,   // Total food harvested (kg/yr, >= 0.0)
+    food_produced: f64, // Total food harvested (kg/yr, >= 0.0)
     food_per_capita: f64, // Average food per person (kg/person-yr, >= 0.0)
-    food_ratio: f64,      // Ratio of food produced to total demand (>= 0.0)
-    fioaa: f64,           // Fraction of industrial output allocated to agriculture [0.0, 0.40]
-    arable_land: f64,     // Active arable land (ha, >= 0.0)
-    aiph: f64,            // Agricultural inputs per hectare ($/ha-yr, >= 0.0)
+    food_ratio: f64, // Ratio of food produced to total demand (>= 0.0)
+    fioaa: f64, // Fraction of industrial output allocated to agriculture [0.0, 0.40]
+    arable_land: f64, // Active arable land (ha, >= 0.0)
+    aiph: f64, // Agricultural inputs per hectare ($/ha-yr, >= 0.0)
 };
 
 /// High-speed safe division preventing NaN, Inf, and division-by-zero.
@@ -46,8 +46,7 @@ pub inline fn safeDiv(numerator: f64, denominator: f64, fallback: f64) f64 {
 
 /// Sanitize floating-point inputs against NaN, Inf, and negative values.
 pub inline fn sanitizeNonNegative(val: f64) f64 {
-    if (std.math.isNan(val) or std.math.isInf(val)) return 0.0;
-    return @max(0.0, val);
+    return if (val > 0.0 and val < std.math.inf(f64)) val else 0.0;
 }
 
 /// The Agriculture & Food Engine (PROJECT.md § Interface Contracts)
@@ -55,22 +54,22 @@ pub const AgricultureEngine = struct {
     state: AgricultureState,
 
     // Initial Physical Constants (World3 Standard Calibration)
-    pub const INITIAL_ARABLE_LAND: f64 = 0.9e9;        // ha (AL)
-    pub const INITIAL_POTENTIALLY_ARABLE: f64 = 2.3e9;  // ha (PAL)
-    pub const INITIAL_URBAN_LAND: f64 = 8.2e6;         // ha (UIL)
-    pub const INITIAL_LAND_FERTILITY: f64 = 600.0;     // kg/(ha-yr) (LFERTI)
-    pub const INITIAL_AGRICULTURAL_INPUTS: f64 = 5.0e9;// $/yr (AII)
-    pub const INITIAL_FOOD_RATIO: f64 = 1.0;           // Baseline (FR)
+    pub const INITIAL_ARABLE_LAND: f64 = 0.9e9; // ha (AL)
+    pub const INITIAL_POTENTIALLY_ARABLE: f64 = 2.3e9; // ha (PAL)
+    pub const INITIAL_URBAN_LAND: f64 = 8.2e6; // ha (UIL)
+    pub const INITIAL_LAND_FERTILITY: f64 = 600.0; // kg/(ha-yr) (LFERTI)
+    pub const INITIAL_AGRICULTURAL_INPUTS: f64 = 5.0e9; // $/yr (AII)
+    pub const INITIAL_FOOD_RATIO: f64 = 1.0; // Baseline (FR)
     pub const TOTAL_LAND_CONSERVATION: f64 = 3.2082e9; // Total planetary land stock (ha)
 
     // Operational Parameters
-    pub const FALM: f64 = 0.07;           // Fraction of inputs allocated to land maintenance (0.07)
+    pub const FALM: f64 = 0.07; // Fraction of inputs allocated to land maintenance (0.07)
     pub const HARVEST_EFFICIENCY: f64 = 0.63; // Harvest and processing net factor
-    pub const ALAI: f64 = 2.0;            // Agricultural inputs averaging time (years)
-    pub const ILF: f64 = 600.0;           // Inherent land fertility baseline (kg/ha-yr)
-    pub const PFRT: f64 = 2.0;            // Perceived food ratio smoothing time (years)
+    pub const ALAI: f64 = 2.0; // Agricultural inputs averaging time (years)
+    pub const ILF: f64 = 600.0; // Inherent land fertility baseline (kg/ha-yr)
+    pub const PFRT: f64 = 2.0; // Perceived food ratio smoothing time (years)
     pub const MIN_AGRICULTURAL_INPUTS: f64 = 1.0e8; // Minimum inputs floor ($100M/yr)
-    pub const MIN_LAND_FERTILITY: f64 = 10.0;       // Minimum fertility floor (10 kg/ha-yr)
+    pub const MIN_LAND_FERTILITY: f64 = 10.0; // Minimum fertility floor (10 kg/ha-yr)
 
     pub fn init() AgricultureEngine {
         return AgricultureEngine{
@@ -252,6 +251,19 @@ pub const AgricultureEngine = struct {
         };
     }
 
+    /// Scalar parameters for fused Collision-Zone food mortality composition (zero temp-array allocation).
+    pub inline fn mortalityParams(food_ratio: f64) struct { is_famine: bool, value: f64 } {
+        if (std.math.isNan(food_ratio) or food_ratio < 1.0) {
+            const safe_fr = if (std.math.isNan(food_ratio)) 0.02 else @max(0.0, food_ratio);
+            const lmf = @max(0.02, safe_fr);
+            return .{ .is_famine = true, .value = (1.0 / lmf) - 1.0 };
+        } else {
+            const safe_fr = if (std.math.isInf(food_ratio)) 10.0 else food_ratio;
+            const nutrition_bonus = @min(0.3, 0.3 * ((safe_fr - 1.0) / 4.0));
+            return .{ .is_famine = false, .value = @max(0.70, 1.0 - nutrition_bonus) };
+        }
+    }
+
     /// Collision-Zone demographic interface: computes age-specific food mortality multiplier vector.
     /// Under starvation (food_ratio < 1.0):
     ///   LMF = @max(0.02, food_ratio)
@@ -262,23 +274,21 @@ pub const AgricultureEngine = struct {
     ///   M_mult,food[age] = @max(0.70, 1.0 - nutrition_bonus)
     pub fn calculateMortalityMultiplier(food_ratio: f64, vuln_profile: *const [104]f64) [104]f64 {
         var mult: [104]f64 = undefined;
+        const V4 = @Vector(4, f64);
+        const v_zero: V4 = @splat(0.0);
+        const v_one: V4 = @splat(1.0);
+        const params = mortalityParams(food_ratio);
 
-        if (std.math.isNan(food_ratio) or food_ratio < 1.0) {
-            const safe_fr = if (std.math.isNan(food_ratio)) 0.02 else @max(0.0, food_ratio);
-            const lmf = @max(0.02, safe_fr);
-            const famine_severity = (1.0 / lmf) - 1.0;
-            for (0..104) |i| {
-                const v = @max(0.0, vuln_profile[i]);
-                mult[i] = @max(1.0, 1.0 + v * famine_severity);
+        if (params.is_famine) {
+            const v_sev: V4 = @splat(params.value);
+            var i: usize = 0;
+            while (i < 104) : (i += 4) {
+                const v_raw: V4 = vuln_profile[i..][0..4].*;
+                const v = @max(v_zero, v_raw);
+                mult[i..][0..4].* = @max(v_one, v_one + v * v_sev);
             }
         } else {
-            const safe_fr = if (std.math.isInf(food_ratio)) 10.0 else food_ratio;
-            const nutrition_bonus = @min(0.3, 0.3 * ((safe_fr - 1.0) / 4.0));
-            const base_mort = @max(0.70, 1.0 - nutrition_bonus);
-            for (0..104) |i| {
-                _ = vuln_profile[i];
-                mult[i] = base_mort;
-            }
+            @memset(&mult, params.value);
         }
         return mult;
     }
@@ -289,12 +299,17 @@ pub const AgricultureEngine = struct {
         females: *const [104]f64,
         curves: *const AgricultureCurves,
     ) f64 {
-        var total_demand: f64 = 0.0;
-        for (0..104) |i| {
-            const pop_cohort = @max(0.0, males[i]) + @max(0.0, females[i]);
-            total_demand += pop_cohort * @max(0.0, curves.food_demand_profile[i]);
+        const V4 = @Vector(4, f64);
+        const v_zero: V4 = @splat(0.0);
+        var v_sum: V4 = v_zero;
+        var i: usize = 0;
+        while (i < 104) : (i += 4) {
+            const m: V4 = males[i..][0..4].*;
+            const f: V4 = females[i..][0..4].*;
+            const d: V4 = curves.food_demand_profile[i..][0..4].*;
+            v_sum += (@max(v_zero, m) + @max(v_zero, f)) * @max(v_zero, d);
         }
-        return @max(0.0, total_demand);
+        return @max(0.0, @reduce(.Add, v_sum));
     }
 
     /// Direct helper to obtain default curves from AgricultureEngine
