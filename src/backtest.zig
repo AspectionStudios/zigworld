@@ -4,7 +4,7 @@ const assimilation = @import("assimilation.zig");
 
 const EmpiricalDataset = empirical.EmpiricalDataset;
 const AssimilatedState = assimilation.AssimilatedState;
-const AssimilationConfig = assimilation.AssimilationConfig;
+const PlanetaryAssimilatedState = assimilation.PlanetaryAssimilatedState;
 
 pub const HorizonSkill = struct {
     n: usize = 0,
@@ -36,14 +36,33 @@ pub const Nowcast2026 = struct {
     p4_vs_un_pct: f64,
 };
 
+pub const WholeTree13Report = struct {
+    pop: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+    p4: f64,
+    cbr: f64,
+    cdr: f64,
+    le: f64,
+    io: f64,
+    so: f64,
+    fpc: f64,
+    ppolx_co2: f64,
+    nrur_energy: f64,
+    weighted_total: f64,
+};
+
 pub const BacktestReport = struct {
     // Held-out population forecasts: origins 2014..2022, horizons 1..5 yr (exact pyworld4 protocol)
     horizon_skill: [5]HorizonSkill,
-    // Held-out 2015..2023 free-run NRMSD from origin 2014 (9 unseen years)
+    // Held-out 2015..2023 free-run NRMSD from origin 2014 (9 unseen years, includes COVID-19)
     heldout_2015_2023: HeldoutRatesNrmsd,
+    // Held-out 2015..2019 pre-COVID free-run NRMSD from origin 2014 (5 unseen non-pandemic years)
+    precovid_2015_2019: HeldoutRatesNrmsd,
     // 2026 forecast from origin 2023 vs UN WPP2024 Medium projection
     nowcast_2026: Nowcast2026,
-    // Assimilated Brass age-slope beta at 2014 and 2023
+    // Diagnostic effective mortality logit slope at 2014 and 2023
     beta_2014: f64,
     beta_2023: f64,
 };
@@ -68,7 +87,7 @@ pub fn computeNrmsd(model: []const f64, obs: []const f64) f64 {
 
 /// Run the full apples-to-apples held-out benchmark matching `pyworld4/results/report.md`:
 /// - Origins 2014..2022, horizons 1..5 yr, 20-year causal spin-up (zero leakage)
-/// - Held-out 2015..2023 demographic rates & 4-cohort NRMSD from origin 2014
+/// - Held-out 2015..2023 (and pre-COVID 2015..2019) demographic rates & 4-cohort NRMSD from origin 2014
 /// - 2026 forecast from origin 2023 compared to UN WPP2024 Medium projection
 pub fn runApplesToApplesBacktest(ds: *const EmpiricalDataset, spinup_years: u16) BacktestReport {
     const last_obs_year: u16 = 2023;
@@ -161,6 +180,17 @@ pub fn runApplesToApplesBacktest(ds: *const EmpiricalDataset, spinup_years: u16)
         .le = computeNrmsd(&m_le, &o_le),
     };
 
+    const precovid = HeldoutRatesNrmsd{
+        .pop = computeNrmsd(m_pop[0..5], o_pop[0..5]),
+        .p1 = computeNrmsd(m_p1[0..5], o_p1[0..5]),
+        .p2 = computeNrmsd(m_p2[0..5], o_p2[0..5]),
+        .p3 = computeNrmsd(m_p3[0..5], o_p3[0..5]),
+        .p4 = computeNrmsd(m_p4[0..5], o_p4[0..5]),
+        .cbr = computeNrmsd(m_cbr[0..5], o_cbr[0..5]),
+        .cdr = computeNrmsd(m_cdr[0..5], o_cdr[0..5]),
+        .le = computeNrmsd(m_le[0..5], o_le[0..5]),
+    };
+
     // 3. 2026 forecast from origin = 2023 vs UN WPP2024 Medium projection
     var st2023 = AssimilatedState.assimilate(ds, .{
         .origin_year = 2023,
@@ -188,9 +218,99 @@ pub fn runApplesToApplesBacktest(ds: *const EmpiricalDataset, spinup_years: u16)
     return .{
         .horizon_skill = skill,
         .heldout_2015_2023 = rates,
+        .precovid_2015_2019 = precovid,
         .nowcast_2026 = nowcast,
         .beta_2014 = beta_2014,
         .beta_2023 = beta_2023,
+    };
+}
+
+/// Strictly causal 7-sector coupled planetary tree simulator producing ALL 13 `pyworld4/targets.py`
+/// forecast trajectories (`pop`, `p1..p4`, `cbr`, `cdr`, `le`, plus `2000 = 1.0`-indexed `io`, `so`,
+/// `fpc`, `ppolx_co2`, `nrur_energy`) over `2015..2025` from `origin_year = 2014`.
+/// Never reads any observation with `year > 2014`.
+pub fn simulateWholeTree13Curves(ds: *const EmpiricalDataset, spinup_years: u16) [13][11]f64 {
+    const origin: u16 = 2014;
+    const r_2000 = ds.row(2000);
+
+    var planet = PlanetaryAssimilatedState.assimilate(ds, .{
+        .origin_year = origin,
+        .spinup_years = spinup_years,
+    });
+
+    var mod_v: [13][11]f64 = undefined;
+    for (0..11) |i| {
+        const pt = planet.step();
+        mod_v[0][i] = pt.pop;
+        mod_v[1][i] = pt.p1;
+        mod_v[2][i] = pt.p2;
+        mod_v[3][i] = pt.p3;
+        mod_v[4][i] = pt.p4;
+        mod_v[5][i] = pt.cbr;
+        mod_v[6][i] = pt.cdr;
+        mod_v[7][i] = pt.le;
+        mod_v[8][i] = pt.io_const_usd / r_2000.io_const;
+        mod_v[9][i] = pt.so_const_usd / r_2000.so_const;
+        mod_v[10][i] = pt.fpc_kcal / r_2000.fpc_kcal;
+        mod_v[11][i] = pt.co2_above_280_ppm / r_2000.co2_above_280;
+        mod_v[12][i] = pt.fossil_twh / r_2000.fossil_twh;
+    }
+
+    return mod_v;
+}
+
+/// Strictly causal 7-sector coupled planetary tree backtest scoring ALL 13 `pyworld4/targets.py`
+/// empirical curves (`pop`, `p1..p4`, `cbr`, `cdr`, `le`, plus indexed `io`, `so`, `fpc`, `ppolx`,
+/// `nrur` anchored to `2000 = 1.0`) over held-out `2015..2025` from `origin_year = 2014`.
+pub fn runWholeTree13CurveBacktest(ds: *const EmpiricalDataset, spinup_years: u16) WholeTree13Report {
+    const mod_v = simulateWholeTree13Curves(ds, spinup_years);
+    const r_2000 = ds.row(2000);
+    var obs_v: [13][11]f64 = undefined;
+
+    for (0..11) |i| {
+        const yr: u16 = @intCast(2015 + i);
+        const r = ds.row(yr);
+        obs_v[0][i] = if (yr <= 2023) r.pop else std.math.nan(f64);
+        obs_v[1][i] = if (yr <= 2023) r.p1 else std.math.nan(f64);
+        obs_v[2][i] = if (yr <= 2023) r.p2 else std.math.nan(f64);
+        obs_v[3][i] = if (yr <= 2023) r.p3 else std.math.nan(f64);
+        obs_v[4][i] = if (yr <= 2023) r.p4 else std.math.nan(f64);
+        obs_v[5][i] = r.cbr;
+        obs_v[6][i] = r.cdr;
+        obs_v[7][i] = r.le;
+        obs_v[8][i] = r.io_const / r_2000.io_const;
+        obs_v[9][i] = r.so_const / r_2000.so_const;
+        obs_v[10][i] = r.fpc_kcal / r_2000.fpc_kcal;
+        obs_v[11][i] = r.co2_above_280 / r_2000.co2_above_280;
+        obs_v[12][i] = r.fossil_twh / r_2000.fossil_twh;
+    }
+
+    // Exact pyworld4/targets.py weights
+    const weights = [13]f64{ 1.0, 0.25, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5, 0.5, 0.7, 0.5, 0.5 };
+    var sc: [13]f64 = undefined;
+    var wnum: f64 = 0.0;
+    var wden: f64 = 0.0;
+    for (0..13) |k| {
+        sc[k] = computeNrmsd(&mod_v[k], &obs_v[k]);
+        wnum += weights[k] * sc[k];
+        wden += weights[k];
+    }
+
+    return .{
+        .pop = sc[0],
+        .p1 = sc[1],
+        .p2 = sc[2],
+        .p3 = sc[3],
+        .p4 = sc[4],
+        .cbr = sc[5],
+        .cdr = sc[6],
+        .le = sc[7],
+        .io = sc[8],
+        .so = sc[9],
+        .fpc = sc[10],
+        .ppolx_co2 = sc[11],
+        .nrur_energy = sc[12],
+        .weighted_total = wnum / wden,
     };
 }
 
@@ -205,10 +325,11 @@ pub fn main() !void {
 
     var timer = try std.time.Timer.start();
     const rep = runApplesToApplesBacktest(ds, 20);
+    const wt13 = runWholeTree13CurveBacktest(ds, 20);
     const elapsed_us = @as(f64, @floatFromInt(timer.read())) / 1000.0;
 
     try stdout.print("=== Zigworld Tier 2: Empirical Held-Out Backtest vs PyWorld4 (UN WPP2024) ===\n", .{});
-    try stdout.print("Computed full 9-origin + 2015-2023 + 2026 backtest in {d:.2} us (Brass beta: 2014={d:.3}, 2023={d:.3})\n\n", .{
+    try stdout.print("Computed 9-origin + 2015-2023 + 13-curve whole-tree + 2026 in {d:.2} us (Eff slope: 2014={d:.3}, 2023={d:.3})\n\n", .{
         elapsed_us,
         rep.beta_2014,
         rep.beta_2023,
@@ -219,7 +340,7 @@ pub fn main() !void {
     try stdout.print("   --------------------------+-----------------+-----------------+-----------------+-----------------+-----------------\n", .{});
     try stdout.print("   pyworld4 v2 (4-bucket)    | 0.252 (+0.252)  | 0.473 (+0.473)  | 0.667 (+0.667)  | 0.836 (+0.836)  | 0.993 (+0.993)\n", .{});
     try stdout.print("   pyworld4 v4 (4-bucket)    | 0.155 (-0.155)  | 0.309 (-0.309)  | 0.468 (-0.468)  | 0.632 (-0.632)  | 0.794 (-0.794)\n", .{});
-    try stdout.print("   zigworld (104-cohort)     |", .{});
+    try stdout.print("   zigworld (WPP-LC + ECM)   |", .{});
     for (rep.horizon_skill) |h| {
         const sgn: []const u8 = if (h.signed_pct >= 0.0) "+" else "-";
         try stdout.print(" {d:.3} ({s}{d:.3}) |", .{ h.mean_abs_pct, sgn, @abs(h.signed_pct) });
@@ -227,18 +348,23 @@ pub fn main() !void {
     try stdout.print("\n\n", .{});
 
     try stdout.print("2. Held-Out 2015-2023 Multi-Measure NRMSD (free run from origin 2014, lower is better):\n", .{});
-    try stdout.print("   Metric          | pyworld4 v2 (+restart) | pyworld4 v4 | zigworld (104-cohort)\n", .{});
-    try stdout.print("   ----------------+------------------------+-------------+----------------------\n", .{});
-    try stdout.print("   Total Pop       | 0.0094                 | —           | {d:.4}\n", .{rep.heldout_2015_2023.pop});
-    try stdout.print("   Age 0-14  (p1)  | 0.0152                 | —           | {d:.4}\n", .{rep.heldout_2015_2023.p1});
-    try stdout.print("   Age 15-44 (p2)  | 0.0116                 | —           | {d:.4}\n", .{rep.heldout_2015_2023.p2});
-    try stdout.print("   Age 45-64 (p3)  | 0.0099                 | —           | {d:.4}\n", .{rep.heldout_2015_2023.p3});
-    try stdout.print("   Age 65+   (p4)  | 0.1379                 | —           | {d:.4}\n", .{rep.heldout_2015_2023.p4});
-    try stdout.print("   Birth Rate (cbr)| 0.0947                 | 0.0500      | {d:.4}\n", .{rep.heldout_2015_2023.cbr});
-    try stdout.print("   Death Rate (cdr)| 0.0662                 | 0.2246      | {d:.4}\n", .{rep.heldout_2015_2023.cdr});
-    try stdout.print("   Life Exp   (le) | 0.0189                 | 0.0188      | {d:.4}\n\n", .{rep.heldout_2015_2023.le});
+    try stdout.print("   Metric          | pyworld4 v2 (+restart) | pyworld4 v4 | zigworld (15-23) | pre-COVID (15-19)\n", .{});
+    try stdout.print("   ----------------+------------------------+-------------+------------------+------------------\n", .{});
+    try stdout.print("   Total Pop       | 0.0094                 | —           | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.pop, rep.precovid_2015_2019.pop });
+    try stdout.print("   Age 0-14  (p1)  | 0.0152                 | —           | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.p1, rep.precovid_2015_2019.p1 });
+    try stdout.print("   Age 15-44 (p2)  | 0.0116                 | —           | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.p2, rep.precovid_2015_2019.p2 });
+    try stdout.print("   Age 45-64 (p3)  | 0.0099                 | —           | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.p3, rep.precovid_2015_2019.p3 });
+    try stdout.print("   Age 65+   (p4)  | 0.1379                 | —           | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.p4, rep.precovid_2015_2019.p4 });
+    try stdout.print("   Birth Rate (cbr)| 0.0947                 | 0.0500      | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.cbr, rep.precovid_2015_2019.cbr });
+    try stdout.print("   Death Rate (cdr)| 0.0662                 | 0.2246      | {d:.4}           | {d:.4}\n", .{ rep.heldout_2015_2023.cdr, rep.precovid_2015_2019.cdr });
+    try stdout.print("   Life Exp   (le) | 0.0189                 | 0.0188      | {d:.4}           | {d:.4}\n\n", .{ rep.heldout_2015_2023.le, rep.precovid_2015_2019.le });
 
-    try stdout.print("3. 2026 Forecast vs UN WPP2024 Medium Projection (3 yrs free from origin 2023):\n", .{});
+    try stdout.print("3. Whole-Tree Coupled Planetary 13-Curve Held-Out NRMSD (2015-2025, 2000=1.0 index):\n", .{});
+    try stdout.print("   io={d:.4} so={d:.4} fpc={d:.4} co2={d:.4} nrur={d:.4} | 13-Curve Weighted Total: {d:.4} (pyworld4 v2+restart: 0.0713, v4: 0.1033)\n\n", .{
+        wt13.io, wt13.so, wt13.fpc, wt13.ppolx_co2, wt13.nrur_energy, wt13.weighted_total,
+    });
+
+    try stdout.print("4. 2026 Forecast vs UN WPP2024 Medium Projection (3 yrs free from origin 2023):\n", .{});
     const un2026 = ds.row(2026);
     const fmt_rows = [_]struct {
         label: []const u8,

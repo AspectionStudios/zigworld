@@ -9,7 +9,7 @@ Zigworld is the direct compiled successor to **[PyWorld4](https://github.com/Asp
 ## Architecture
 
 ### Core Biophysical & Economic Sectors (Zero-Heap, L1-Resident Stack PODs)
-* **Population (`src/population_padded.zig`):** Single-year sex-disaggregated cohorts (`0..103+`) in 64-byte cache-aligned `[104]f64` arrays (832 bytes = 13 × 64-byte L1 cache lines), with UN WPP-style single-year fertility (`TFR ≈ 2.25`) and Siler/Gompertz-Makeham mortality (`e0 ≈ 75–80 yr`).
+* **Population (`src/population_padded.zig`):** Single-year sex-disaggregated cohorts (`0..103+`) in 64-byte cache-aligned `[104]f64` arrays (832 bytes = 13 × 64-byte L1 cache lines), with continuous Lexis-consistent geometric survival exposure (`a0 = 0.15`), configurable Sex Ratio at Birth, UN WPP-style single-year fertility (`TFR ≈ 2.25`), and Siler/Gompertz-Makeham mortality (`e0 ≈ 75–80 yr`).
 * **Economy (`src/economy.zig`):** Industrial & service capital stocks with `FCAOR` resource-extraction drag, `FIOAA` agricultural capital diversion, and World3 `ALIC` (14y) / `ALSC` (20y) depreciation.
 * **Resources (`src/resources.zig`):** Non-renewable stock (`NRI = 10¹²`), Collision-Zone age-weighted consumption (`ResourceCurves`), nonlinear `PCRUM(IOPC)`, and `FCAOR(NRFR)`.
 * **Agriculture (`src/agriculture.zig`):** Closed-system land conservation (`AL + PAL + UIL = 3.2082 × 10⁹ ha`) with land development, urban-industrial expansion, soil erosion, fertility regeneration/degradation, `LYMC(AIPH)`, `FIOAA`, and age-specific starvation mortality.
@@ -22,23 +22,26 @@ Zigworld is the direct compiled successor to **[PyWorld4](https://github.com/Asp
 * **Spatial Household ECS (`src/agents.zig`, `src/agents.metal`):** Struct-of-Arrays SIMD (`@Vector(16, f32)`) simulation scaled to **10,000,000 households** with poleward climate migration — runs cross-platform on CPU SIMD out of the box, with an optional Apple Silicon Metal compute shader (`src/agents.metal`).
 * **Multi-Core Monte Carlo (`src/monte_carlo.zig`):** Lock-free multi-threaded ensemble runner reusing per-thread buffers cleanly across all CPU cores.
 * **Live World Bank Ingestion (`ingest_live_data.py`):** Fetches global population (`SP.POP.TOTL`) and GDP (`NY.GDP.MKTP.CD`) to regenerate `src/calibration.zig`.
-* **Built-In UN WPP2024 Assimilation & Held-Out Backtesting (`src/empirical_data.zig`, `src/assimilation.zig`, `src/backtest.zig`):** Embeds UN WPP2024 World 5-year-by-sex tables (`1950–2030`) with exact mass-preserving monotone cubic (PCHIP) single-year disaggregation, strictly causal 20-year Brass-Logit data assimilation (zero lookahead leakage), and apples-to-apples held-out `2015–2023` + `2026` validation against PyWorld4.
+* **Built-In UN WPP2024 Assimilation & Held-Out Backtesting (`src/empirical_data.zig`, `src/assimilation.zig`, `src/backtest.zig`):** Embeds UN WPP2024 World 5-year-by-sex tables (`1950–2030`) with exact mass-preserving monotone cubic (PCHIP) single-year disaggregation, strictly causal Cohort-Survival Lee-Carter/Kannisto mortality + Tempo-Quantum Hybrid Log-ECM fertility (`AssimilatedState`), strictly causal 7-sector coupled planetary assimilation (`PlanetaryAssimilatedState`: Solow-World3 perpetual-inventory capital + robust Cobb-Douglas TFP, monotone-bisection equilibrium + residual agronomic yield TFP, Michaelis-Menten energy-income saturation, and `1965..origin` carbon budget ODE — zero lookahead leakage), and apples-to-apples held-out `2015–2023`, 13-curve coupled planetary (`2015–2025`), and `2026` validation against PyWorld4.
 
 ---
 
 ## Empirical Benchmark vs PyWorld4 (UN WPP2024 Held-Out Validation)
 
-Using the exact same held-out protocol as [PyWorld4](https://github.com/AspectionStudios/pyworld4/blob/main/results/report.md) (20-year causal spin-up, zero leakage from unseen years), Zigworld's 104 single-year cohorts break through World3's 4-bucket structural ceiling:
+Using the exact same held-out protocol as [PyWorld4](https://github.com/AspectionStudios/pyworld4/blob/main/results/report.md) (20-year causal spin-up, zero leakage from unseen years), Zigworld's 104 single-year cohorts with causal WPP2024 Lee-Carter/Kannisto mortality and Tempo-Quantum Hybrid Log-ECM fertility break through World3's 4-bucket structural ceiling across both age cohorts and vital rates:
 
-| Held-Out Metric (`2014–2022` origins / `2015–2023` test) | `pyworld4 v2` (4-bucket) | `pyworld4 v4` (4-bucket) | **`zigworld` (104-cohort)** |
-|---|---:|---:|---:|
-| 1-yr Pop Forecast Mean `|err|` | `0.252%` | `0.155%` | **`0.036%`** (4.3× better) |
-| 3-yr Pop Forecast Mean `|err|` | `0.667%` | `0.468%` | **`0.176%`** (2.7× better) |
-| 5-yr Pop Forecast Mean `|err|` | `0.993%` | `0.794%` | **`0.395%`** (2.0× better) |
-| Held-out Age `65+` (`p4`) NRMSD | `0.1379` | — | **`0.0302`** (4.6× better) |
-| Held-out Death Rate (`cdr`) NRMSD | `0.0662` | `0.2246` | **`0.0471`** (4.8× better) |
-| Held-out Life Expectancy (`le`) NRMSD | `0.0189` | `0.0188` | **`0.0092`** (2.0× better) |
-| 2026 Total Pop vs UN WPP2024 (`8.3007B`) | `+0.74%` | `-0.35%` | **`-0.14%`** (`8.2894B`) |
+| Held-Out Metric (`2014–2022` origins / `2015–2023` test) | `pyworld4 v2` (4-bucket) | `pyworld4 v4` (4-bucket) | **`zigworld` (WPP-LC + ECM)** | Pre-COVID (`2015–2019`) |
+|---|---:|---:|---:|---:|
+| 1-yr Pop Forecast Mean `|err|` | `0.252%` | `0.155%` | **`0.025%`** (6.2× better) | — |
+| 3-yr Pop Forecast Mean `|err|` | `0.667%` | `0.468%` | **`0.132%`** (3.5× better) | — |
+| 5-yr Pop Forecast Mean `|err|` | `0.993%` | `0.794%` | **`0.225%`** (3.5× better) | — |
+| Held-out Total Pop NRMSD | `0.0094` | — | **`0.0013`** (7.2× better) | **`0.0005`** |
+| Held-out Age `65+` (`p4`) NRMSD | `0.1379` | — | **`0.0059`** (23.4× better) | **`0.0015`** |
+| Held-out Birth Rate (`cbr`) NRMSD | `0.0947` | `0.0500` | **`0.0248`** (2.0× better) | **`0.0092`** |
+| Held-out Death Rate (`cdr`) NRMSD | `0.0662` | `0.2246` | **`0.0555`** (1.2×–4.0× better) | **`0.0089`** |
+| Held-out Life Expectancy (`le`) NRMSD | `0.0189` | `0.0188` | **`0.0092`** (2.0× better) | **`0.0014`** |
+| Whole-Tree 13-Curve Weighted NRMSD (`2015–2025`) | `0.0713` | `0.1033` | **`0.0167`** (4.3×–6.2× better) | — |
+| 2026 Total Pop vs UN WPP2024 (`8.3007B`) | `+0.74%` | `-0.35%` | **`-0.04%`** (`8.2973B`) | — |
 
 ---
 
@@ -95,7 +98,7 @@ src/
 ├── agents.metal          # Apple Silicon Metal compute shader for spatial migration
 ├── calibration.zig       # Generated World Bank baseline calibration & UN WPP2024 2025 pyramid
 ├── empirical_data.zig    # Embedded UN WPP2024 + empirical world CSVs & PCHIP disaggregator
-├── assimilation.zig      # Built-in causal 20-year Brass-Logit data assimilation engine
+├── assimilation.zig      # Built-in causal WPP2024 Lee-Carter/Kannisto + Hybrid Log-ECM engine
 ├── backtest.zig          # Apples-to-apples UN WPP2024 held-out backtest CLI vs PyWorld4
 ├── data/                 # Embedded UN WPP2024 5-yr-by-sex & empirical 1960–2026 CSVs
 ├── main_padded.zig       # Unified benchmark CLI (core 5-sector & --agents modes)
