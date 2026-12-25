@@ -26,4 +26,5 @@ test {
     _ = climate;
     _ = agents;
     _ = empirical_data;
+    _ = assimilation;
 }

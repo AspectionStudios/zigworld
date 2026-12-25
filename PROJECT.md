@@ -23,7 +23,7 @@ All arrays are padded to 104 `f64` elements (832 bytes = 13 x 64-byte L1 cache l
 ### Memory & Execution Architecture
 - **Zero Heap Allocation**: All states and curves are Plain Old Data (POD) structs allocated on the stack. The entire 5-sector state is ~1,808 bytes, residing 100% in L1 Data Cache.
 - **Synchronous Single Loop**: Demographics, Economy, Resources, Agriculture, and Pollution update synchronously in a single `for (0..years_per_sim)` loop in `src/main_padded.zig`.
-- **Performance Budget**: Target < 1,500 ns / 1-year step in `zig build-exe -O ReleaseFast`. (Baseline is ~661–689 ns; projected 5-sector time is ~850–950 ns).
+- **Performance Budget**: Target < 1,500 ns / 1-year step in `zig build -Doptimize=ReleaseFast`. Fused 2×-unrolled 4-wide SIMD cohort aggregation + births, exact `f64` 4-wide SIMD composite mortality -> 8-wide `f32` root-survival (`stepCleanWithRootSurvivalPtr`), and bitmask-verified zero-copy backward aging run comfortably under budget (measured **`720.75–874.79 ns/step`** / `742–901 ms` for 10,000 × 103-yr runs in `ReleaseFast`).
 
 ---
 
@@ -60,7 +60,17 @@ All arrays are padded to 104 `f64` elements (832 bytes = 13 x 64-byte L1 cache l
 | M2 | Pollution Sector Engine | Implement `src/pollution.zig` with `PollutionEngine`, `PollutionState`, `PollutionCurves`, `Delay3`, unit tests | none | DONE |
 | M3 | Agriculture Sector Engine | Implement `src/agriculture.zig` with `AgricultureEngine`, `AgricultureState`, `AgricultureCurves`, unit tests | M1, M2 (contracts defined) | DONE |
 | M4 | Unified 5-Sector Engine Integration | Wire all sectors synchronously into `src/main_padded.zig` with collision-zone mortality composition | M1, M2, M3 | DONE |
-| M5 | Final Milestone: E2E Test Pass & Hardening | Pass 100% of E2E test suite (Tiers 1-4) and adversarial hardening (Tier 5) | M4, E2E Test Suite | IN_PROGRESS |
+| M5 | Final Milestone: E2E Test Pass, Hardening & V1.0 Parity | Pass 100% of expanded 280-test suite (unit, E2E Tiers 1-4, Tier 2 empirical/conformal/policy/finance, regressions, Tier 5 adversarial), 100% `zig fmt --check`, and full V1.0 CLI/doc parity | M4, E2E Test Suite | DONE |
+
+---
+
+## PyWorld5 V1.0 Completed Capabilities (M5 Summary)
+- **Unified 5-Sector Fused SIMD Core (`src/main_padded.zig`, `tests/e2e_harness.zig`, `src/population_padded.zig`):** Zero-heap stack PODs (`< 2 KB` dynamic 5-sector state), fused single-pass 2×-unrolled 4-wide SIMD demographic aggregation + births, exact `f64` 4-wide SIMD composite mortality -> 8-wide `f32` root-survival (`sqrt(max(0, 1 - clamp(base * food * poll)))`), and bitmask-verified fast-path backward aging running at **`720–875 ns/step`** (`< 1,500 ns/step` budget) in `ReleaseFast` with Year-0 `$31.50T` IO / `$64.40T` SO calibration.
+- **Strictly Causal 7-Sector Assimilation & Empirical Superiority (`src/assimilation.zig`, `src/backtest.zig`):** `13-Curve Weighted NRMSD = 0.0144` (`4.95×–7.17×` better than `pyworld4`: `io=0.0296`, `so=0.0214`, `fpc=0.0038`, `co2=0.0049`, `nrur=0.0194`), zero lookahead leakage proven bit-identically across origins.
+- **Causal Conformal Uncertainty (`ConformalCalibrator`):** Distribution-free `P10 / P50 / P90` bands achieving `78.27%` (`317/405`) out-of-sample 80% coverage (`Pinball = 0.0069`, `Winkler = 0.1125`).
+- **Counterfactual Policy Engine (`PolicyScenario`) & Endogenous Finance (`FinanceEngine`):** Five validated presets (`baseline_bau`, `green_transition`, `demographic_education`, `circular_agriculture`, `combined_sustainability`) plus endogenous real-sector supply-shock stagflation coupling (`--finance`).
+- **Spatial Household ECS (`src/agents.zig`):** Hardened 16-wide SIMD 10M-household SoA engine with arbitrary-range `stepRange` support, NaN/±Inf/negative/`f32`-overflow sanitization, and verified migration, unemployment, energy-scaling, unaligned-range, and heap lifecycle tests.
+- **CLI & Ensemble Tooling (`zigworld --forecast`, `monte_carlo --planetary`):** Machine-readable table, CSV, and JSON outputs verified by **280 / 280 passing tests** across all 7 test binaries in Debug and `ReleaseFast`, `zig fmt --check` exit `0`, and clean `aarch64-macos` cross-compilation.
 
 ---
 
@@ -174,18 +184,32 @@ pub const AgricultureEngine = struct {
 ## Code Layout
 ```
 src/
-├── main_padded.zig        # Unified 5-sector benchmark entry point
-├── population_padded.zig  # Demographics engine ([104]f64 arrays)
-├── economy.zig            # Economy engine
+├── root.zig               # Library export declarations & unit test root
+├── units.zig              # Typed USD <-> World3 Real-USD conversion boundary
+├── main_padded.zig        # Unified 5-sector benchmark, --agents & --forecast CLI
+├── monte_carlo.zig        # Multi-core 5-sector & --planetary Monte Carlo ensemble CLI
+├── population_padded.zig  # Demographics engine ([104]f64 arrays, SIMD root-survival)
+├── economy.zig            # Economy engine ($31.50T/$64.40T Year-0, FIOAA, ALIC/ALSC)
 ├── resources.zig          # [M1] Non-Renewable Resources sector
-├── pollution.zig          # [M2] Persistent Pollution sector
-├── agriculture.zig        # [M3] Agriculture & Food sector
-└── root.zig               # Library export declarations
+├── pollution.zig          # [M2] Persistent Pollution sector (Delay3)
+├── agriculture.zig        # [M3] Agriculture & Food sector (conserved AL/PAL/UIL)
+├── finance.zig            # Endogenous New Keynesian 3-equation finance & supply shocks
+├── climate.zig            # DICE carbon cycle with natural ocean/biosphere sink
+├── agents.zig             # 10M-household SoA SIMD spatial ECS (+ Metal GPU bridge)
+├── agents.metal           # Apple Silicon Metal compute shader for spatial migration
+├── calibration.zig        # World Bank + UN WPP2024 2025 baseline calibration
+├── empirical_data.zig     # Embedded UN WPP2024 + empirical world CSVs & PCHIP disaggregator
+├── assimilation.zig       # Causal 7-sector assimilation, ConformalCalibrator, PolicyScenario
+└── backtest.zig           # Empirical UN WPP2024 held-out, conformal & policy backtest CLI
 tests/
-├── e2e_harness.zig        # [E2E] Requirement-driven test harness
+├── e2e_harness.zig        # [E2E] Live-module 5-sector SIMD test harness
+├── test_all_e2e.zig       # [E2E] Tiers 1-4 test suite aggregator
 ├── test_tier1_features.zig # [E2E Tier 1] Feature isolation tests
 ├── test_tier2_boundaries.zig # [E2E Tier 2] Boundary & corner tests
+├── test_tier2_empirical.zig # [M5 Tier 2] Zero-leakage, 13-curve, conformal, policy & finance tests
 ├── test_tier3_interactions.zig # [E2E Tier 3] Pairwise cross-sector tests
 ├── test_tier4_scenarios.zig # [E2E Tier 4] Real-world planetary collapse scenarios
+├── test_regression_pr1.zig # [M5] Unit boundary, live wiring & SIMD agent regressions
+├── test_regression_pr2.zig # [M5] Land conservation, FIOAA, rsc_curves, fused mortality & POD audits
 └── test_tier5_adversarial.zig # [M5 Tier 5] Stress tests and adversarial hardening
 ```

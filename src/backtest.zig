@@ -5,6 +5,9 @@ const assimilation = @import("assimilation.zig");
 const EmpiricalDataset = empirical.EmpiricalDataset;
 const AssimilatedState = assimilation.AssimilatedState;
 const PlanetaryAssimilatedState = assimilation.PlanetaryAssimilatedState;
+const PolicyScenario = assimilation.PolicyScenario;
+const ConformalCalibrator = assimilation.ConformalCalibrator;
+const ConformalCurve = assimilation.ConformalCurve;
 
 pub const HorizonSkill = struct {
     n: usize = 0,
@@ -314,6 +317,175 @@ pub fn runWholeTree13CurveBacktest(ds: *const EmpiricalDataset, spinup_years: u1
     };
 }
 
+pub const ProbabilisticBacktestReport = struct {
+    total_evals: usize,
+    total_covered: usize,
+    overall_coverage_pct: f64,
+    mean_norm_pinball: f64,
+    mean_norm_winkler: f64,
+    curve_evals: [assimilation.CONFORMAL_NUM_CURVES]usize,
+    curve_covered: [assimilation.CONFORMAL_NUM_CURVES]usize,
+    curve_coverage_pct: [assimilation.CONFORMAL_NUM_CURVES]f64,
+};
+
+pub const PolicyScenarioSummary = struct {
+    name: []const u8,
+    peak_pop: f64,
+    end_pop: f64,
+    peak_co2_ppm: f64,
+    peak_temp_c: f64,
+    min_food_ratio: f64,
+    mean_food_ratio: f64,
+    end_food_ratio: f64,
+    end_nrfr: f64,
+    end_io_idx: f64,
+    end_le: f64,
+};
+
+/// Out-of-sample strictly causal probabilistic conformal backtest across origins `2014..2022`
+/// targeting held-out `2015..2023` observations for all 9 core curves (`pop`, `cbr`, `cdr`,
+/// `le`, `io`, `so`, `fpc`, `co2`, `nrur`).
+/// Evaluates empirical 80%-interval (`P10..P90`) coverage, mean normalized pinball loss,
+/// and mean normalized Winkler interval score (`alpha = 0.20`).
+pub fn runProbabilisticConformalBacktest(ds: *const EmpiricalDataset, spinup_years: u16) ProbabilisticBacktestReport {
+    const alpha: f64 = 0.20;
+    const last_obs_year: u16 = 2023;
+
+    var total_evals: usize = 0;
+    var total_covered: usize = 0;
+    var curve_evals = [_]usize{0} ** assimilation.CONFORMAL_NUM_CURVES;
+    var curve_covered = [_]usize{0} ** assimilation.CONFORMAL_NUM_CURVES;
+    var pinball_sum: f64 = 0.0;
+    var winkler_sum: f64 = 0.0;
+
+    var origin: u16 = 2014;
+    while (origin <= 2022) : (origin += 1) {
+        const h_len: u16 = @min(@as(u16, assimilation.CONFORMAL_MAX_HORIZON), last_obs_year - origin);
+        const fc = ConformalCalibrator.forecastWithBands(ds, .{
+            .origin_year = origin,
+            .horizon_len = h_len,
+            .spinup_years = spinup_years,
+            .cal_window_years = 20,
+            .alpha = alpha,
+        });
+        for (0..h_len) |hi| {
+            const bp = fc.points[hi];
+            const obs_row = ds.row(bp.year);
+            const obs_vals = [assimilation.CONFORMAL_NUM_CURVES]f64{
+                obs_row.pop,
+                obs_row.cbr,
+                obs_row.cdr,
+                obs_row.le,
+                obs_row.io_const,
+                obs_row.so_const,
+                obs_row.fpc_kcal,
+                obs_row.co2_above_280,
+                obs_row.fossil_twh,
+            };
+            for (0..assimilation.CONFORMAL_NUM_CURVES) |ci| {
+                const y = obs_vals[ci];
+                if (!std.math.isFinite(y) or y <= 1.0e-12) continue;
+                const band = bp.bandFor(@enumFromInt(ci));
+                const covered = (y >= band.p10 and y <= band.p90);
+                total_evals += 1;
+                curve_evals[ci] += 1;
+                if (covered) {
+                    total_covered += 1;
+                    curve_covered[ci] += 1;
+                }
+                const winkler_raw = (band.p90 - band.p10) + (2.0 / alpha) * (@max(0.0, band.p10 - y) + @max(0.0, y - band.p90));
+                winkler_sum += winkler_raw / y;
+
+                const pb10 = @max(0.10 * (y - band.p10), -0.90 * (y - band.p10));
+                const pb50 = 0.50 * @abs(y - band.p50);
+                const pb90 = @max(0.90 * (y - band.p90), -0.10 * (y - band.p90));
+                pinball_sum += ((pb10 + pb50 + pb90) / 3.0) / y;
+            }
+        }
+    }
+
+    var curve_cov_pct = [_]f64{0.0} ** assimilation.CONFORMAL_NUM_CURVES;
+    for (0..assimilation.CONFORMAL_NUM_CURVES) |ci| {
+        curve_cov_pct[ci] = if (curve_evals[ci] > 0)
+            100.0 * @as(f64, @floatFromInt(curve_covered[ci])) / @as(f64, @floatFromInt(curve_evals[ci]))
+        else
+            0.0;
+    }
+
+    const total_f: f64 = @floatFromInt(@max(@as(usize, 1), total_evals));
+    return .{
+        .total_evals = total_evals,
+        .total_covered = total_covered,
+        .overall_coverage_pct = 100.0 * @as(f64, @floatFromInt(total_covered)) / total_f,
+        .mean_norm_pinball = pinball_sum / total_f,
+        .mean_norm_winkler = winkler_sum / total_f,
+        .curve_evals = curve_evals,
+        .curve_covered = curve_covered,
+        .curve_coverage_pct = curve_cov_pct,
+    };
+}
+
+/// Simulate a single 100-year (`2025..2125` from `origin = 2023`) counterfactual policy scenario.
+pub fn runPolicyScenarioSummary(
+    ds: *const EmpiricalDataset,
+    name: []const u8,
+    policy: PolicyScenario,
+    spinup_years: u16,
+) PolicyScenarioSummary {
+    const r_2000 = ds.row(2000);
+    var planet = PlanetaryAssimilatedState.assimilate(ds, .{
+        .origin_year = 2023,
+        .spinup_years = spinup_years,
+    });
+
+    var peak_pop: f64 = 0.0;
+    var peak_co2_ppm: f64 = 0.0;
+    var peak_temp_c: f64 = -100.0;
+    var min_food_ratio: f64 = std.math.inf(f64);
+    var sum_food_ratio: f64 = 0.0;
+    var cnt_food_ratio: f64 = 0.0;
+    var end_pt: assimilation.PlanetaryPoint = undefined;
+
+    // 102 annual steps from origin 2023 -> years 2024..2125; aggregate comparative stats over 2025..2125.
+    for (0..102) |_| {
+        end_pt = planet.stepWithPolicy(policy, 1.0, 1.0);
+        if (end_pt.year >= 2025) {
+            if (end_pt.pop > peak_pop) peak_pop = end_pt.pop;
+            const total_co2 = 280.0 + end_pt.co2_above_280_ppm;
+            if (total_co2 > peak_co2_ppm) peak_co2_ppm = total_co2;
+            if (end_pt.temperature_anomaly > peak_temp_c) peak_temp_c = end_pt.temperature_anomaly;
+            if (end_pt.food_ratio < min_food_ratio) min_food_ratio = end_pt.food_ratio;
+            sum_food_ratio += end_pt.food_ratio;
+            cnt_food_ratio += 1.0;
+        }
+    }
+
+    return .{
+        .name = name,
+        .peak_pop = peak_pop,
+        .end_pop = end_pt.pop,
+        .peak_co2_ppm = peak_co2_ppm,
+        .peak_temp_c = peak_temp_c,
+        .min_food_ratio = min_food_ratio,
+        .mean_food_ratio = sum_food_ratio / @max(1.0, cnt_food_ratio),
+        .end_food_ratio = end_pt.food_ratio,
+        .end_nrfr = end_pt.nrfr,
+        .end_io_idx = end_pt.io_const_usd / r_2000.io_const,
+        .end_le = end_pt.le,
+    };
+}
+
+/// Evaluate all 5 named `PolicyScenario` presets over `2025..2125` from `origin = 2023`.
+pub fn runAllPolicyScenarios(ds: *const EmpiricalDataset, spinup_years: u16) [5]PolicyScenarioSummary {
+    return .{
+        runPolicyScenarioSummary(ds, "baseline_bau", PolicyScenario.baseline_bau, spinup_years),
+        runPolicyScenarioSummary(ds, "green_transition", PolicyScenario.green_transition, spinup_years),
+        runPolicyScenarioSummary(ds, "demographic_education", PolicyScenario.demographic_education, spinup_years),
+        runPolicyScenarioSummary(ds, "circular_agriculture", PolicyScenario.circular_agriculture, spinup_years),
+        runPolicyScenarioSummary(ds, "combined_sustainability", PolicyScenario.combined_sustainability, spinup_years),
+    };
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -326,11 +498,13 @@ pub fn main() !void {
     var timer = try std.time.Timer.start();
     const rep = runApplesToApplesBacktest(ds, 20);
     const wt13 = runWholeTree13CurveBacktest(ds, 20);
-    const elapsed_us = @as(f64, @floatFromInt(timer.read())) / 1000.0;
+    const core_elapsed_us = @as(f64, @floatFromInt(timer.read())) / 1000.0;
+    const prob_rep = runProbabilisticConformalBacktest(ds, 20);
+    const policy_reps = runAllPolicyScenarios(ds, 20);
 
     try stdout.print("=== Zigworld Tier 2: Empirical Held-Out Backtest vs PyWorld4 (UN WPP2024) ===\n", .{});
     try stdout.print("Computed 9-origin + 2015-2023 + 13-curve whole-tree + 2026 in {d:.2} us (Eff slope: 2014={d:.3}, 2023={d:.3})\n\n", .{
-        elapsed_us,
+        core_elapsed_us,
         rep.beta_2014,
         rep.beta_2023,
     });
@@ -386,6 +560,35 @@ pub fn main() !void {
         const sgn: []const u8 = if (fr.pct >= 0.0) "+" else "-";
         try stdout.print("   {s} | {d:12.4} | {d:14.4} |       {s}{d:6.2}% |      {s} |      {s}\n", .{
             fr.label, fr.zw_val / 1e9, fr.un_val / 1e9, sgn, @abs(fr.pct), fr.v2_str, fr.v4_str,
+        });
+    }
+
+    try stdout.print("\n5. Strictly Causal Probabilistic Uncertainty Backtest (Conformal P10/P50/P90, origins 2014-2022 -> 2015-2023):\n", .{});
+    try stdout.print("   Overall 80% Interval Coverage: {d:.2}% ({d}/{d}) | Mean Norm Pinball: {d:.4} | Mean Norm Winkler: {d:.4}\n", .{
+        prob_rep.overall_coverage_pct,
+        prob_rep.total_covered,
+        prob_rep.total_evals,
+        prob_rep.mean_norm_pinball,
+        prob_rep.mean_norm_winkler,
+    });
+    const curve_labels = [assimilation.CONFORMAL_NUM_CURVES][]const u8{ "pop", "cbr", "cdr", "le", "io", "so", "fpc", "co2", "nrur" };
+    try stdout.print("   Per-Curve Coverage:", .{});
+    for (0..assimilation.CONFORMAL_NUM_CURVES) |ci| {
+        try stdout.print(" {s}={d:.1}%", .{ curve_labels[ci], prob_rep.curve_coverage_pct[ci] });
+    }
+    try stdout.print("\n\n6. 100-Year Counterfactual Policy Scenarios (2025-2125 from origin 2023):\n", .{});
+    try stdout.print("   Scenario                | peak_pop | end_pop | peak_co2_ppm | peak_temp_c | min_food_ratio | end_nrfr | end_io_idx\n", .{});
+    try stdout.print("   ------------------------+----------+---------+--------------+-------------+----------------+----------+-----------\n", .{});
+    for (policy_reps) |ps| {
+        try stdout.print("   {s:<23} |   {d:5.2}B |  {d:5.2}B |       {d:6.1} |      {d:6.2} |          {d:5.3} |    {d:5.3} |      {d:5.2}\n", .{
+            ps.name,
+            ps.peak_pop / 1e9,
+            ps.end_pop / 1e9,
+            ps.peak_co2_ppm,
+            ps.peak_temp_c,
+            ps.min_food_ratio,
+            ps.end_nrfr,
+            ps.end_io_idx,
         });
     }
 }

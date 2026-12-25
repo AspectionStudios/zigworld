@@ -105,19 +105,77 @@ pub fn step5Sectors(
     base_mort_f: *const [104]f64,
     dt: f64,
 ) StepOutput {
-    // 1. Gather Demographic Totals (Single-pass Collision-Zone vector scan)
+    // 1. Gather Demographic Totals + Fused Births & IEEE-754 finite check (Single-pass 2x-unrolled 4-wide SIMD scan)
     const total_pop = ctx.dem.state.total_pop;
-    var total_labor: f64 = 0.0;
-    var total_food_demand: f64 = 0.0;
-    var total_energy: f64 = 0.0;
-    var total_rsc_pop: f64 = 0.0;
-    for (0..104) |age| {
-        const cohort_pop = ctx.dem.state.males[age] + ctx.dem.state.females[age];
-        total_labor += cohort_pop * ctx.econ_curves.labor_participation[age];
-        total_food_demand += cohort_pop * ctx.agr_curves.food_demand_profile[age];
-        total_energy += cohort_pop * ctx.econ_curves.energy_demand_profile[age];
-        total_rsc_pop += cohort_pop * ctx.rsc_curves.resource_usage_profile[age];
+    const V4 = @Vector(4, f64);
+    const V4u = @Vector(4, u64);
+    const v_zero: V4 = @splat(0.0);
+    const v_one: V4 = @splat(1.0);
+    const v_magic: V4u = @splat(0x0010_0000_0000_0000);
+
+    var v_labor0: V4 = v_zero;
+    var v_labor1: V4 = v_zero;
+    var v_food0: V4 = v_zero;
+    var v_food1: V4 = v_zero;
+    var v_energy0: V4 = v_zero;
+    var v_energy1: V4 = v_zero;
+    var v_rsc0: V4 = v_zero;
+    var v_rsc1: V4 = v_zero;
+    var v_births0: V4 = v_zero;
+    var v_births1: V4 = v_zero;
+    var v_prev0: V4 = v_zero;
+    var v_prev1: V4 = v_zero;
+    var v_bad0: V4u = @splat(0);
+    var v_bad1: V4u = @splat(0);
+
+    var age: usize = 0;
+    while (age < 104) : (age += 8) {
+        const m0: V4 = ctx.dem.state.males[age..][0..4].*;
+        const f0: V4 = ctx.dem.state.females[age..][0..4].*;
+        const m1: V4 = ctx.dem.state.males[age + 4 ..][0..4].*;
+        const f1: V4 = ctx.dem.state.females[age + 4 ..][0..4].*;
+        const a0: V4 = asfr[age..][0..4].*;
+        const a1: V4 = asfr[age + 4 ..][0..4].*;
+        const pop0 = m0 + f0;
+        const pop1 = m1 + f1;
+
+        const m0u: V4u = @bitCast(m0);
+        const m1u: V4u = @bitCast(m1);
+        const f0u: V4u = @bitCast(f0);
+        const f1u: V4u = @bitCast(f1);
+        const a0u: V4u = @bitCast(a0);
+        const a1u: V4u = @bitCast(a1);
+        v_bad0 |= (m0u | f0u | a0u) | ((m0u +% v_magic) | (f0u +% v_magic) | (a0u +% v_magic));
+        v_bad1 |= (m1u | f1u | a1u) | ((m1u +% v_magic) | (f1u +% v_magic) | (a1u +% v_magic));
+
+        const lp0: V4 = ctx.econ_curves.labor_participation[age..][0..4].*;
+        const lp1: V4 = ctx.econ_curves.labor_participation[age + 4 ..][0..4].*;
+        const fd0: V4 = ctx.agr_curves.food_demand_profile[age..][0..4].*;
+        const fd1: V4 = ctx.agr_curves.food_demand_profile[age + 4 ..][0..4].*;
+        const ed0: V4 = ctx.econ_curves.energy_demand_profile[age..][0..4].*;
+        const ed1: V4 = ctx.econ_curves.energy_demand_profile[age + 4 ..][0..4].*;
+        const rp0: V4 = ctx.rsc_curves.resource_usage_profile[age..][0..4].*;
+        const rp1: V4 = ctx.rsc_curves.resource_usage_profile[age + 4 ..][0..4].*;
+        v_labor0 += pop0 * lp0;
+        v_labor1 += pop1 * lp1;
+        v_food0 += pop0 * fd0;
+        v_food1 += pop1 * fd1;
+        v_energy0 += pop0 * ed0;
+        v_energy1 += pop1 * ed1;
+        v_rsc0 += pop0 * rp0;
+        v_rsc1 += pop1 * rp1;
+        v_births0 += f0 * a0;
+        v_births1 += f1 * a1;
+        v_prev0 += pop0;
+        v_prev1 += pop1;
     }
+    const total_labor = @reduce(.Add, v_labor0 + v_labor1);
+    const total_food_demand = @reduce(.Add, v_food0 + v_food1);
+    const total_energy = @reduce(.Add, v_energy0 + v_energy1);
+    const total_rsc_pop = @reduce(.Add, v_rsc0 + v_rsc1);
+    const total_births = @reduce(.Add, v_births0 + v_births1);
+    const prev_pop = @reduce(.Add, v_prev0 + v_prev1);
+    const dem_inputs_clean = ((@reduce(.Or, v_bad0 | v_bad1) & 0x8000_0000_0000_0000) == 0) and std.math.isFinite(total_births) and std.math.isFinite(prev_pop);
 
     // 2. Economy Step (gated by Resource Extraction Drag FCAOR; outputs in 2025 USD Trillions)
     const effective_ic = ctx.econ.state.industrial_capital * (1.0 - ctx.rsc.state.fcaor);
@@ -150,20 +208,87 @@ pub fn step5Sectors(
     // 5. Pollution Step
     const pol_out = ctx.pol.step(total_pop, rsc_out.pcrum, agr_out.aiph, agr_out.arable_land, dt);
 
-    // 6. Demographics Interface: Vectorized Composite Mortality Update
-    const food_mort = AgricultureEngine.calculateMortalityMultiplier(agr_out.food_ratio, &ctx.agr_curves.starvation_vulnerability);
-    const poll_mort = PollutionEngine.calculateMortalityMultiplier(pol_out.ppolx, &ctx.pol_curves.vulnerability_profile);
+    // 6. Demographics Interface: Fused branch-free SIMD Composite Mortality -> Root-Survival
+    const food_params = AgricultureEngine.mortalityParams(agr_out.food_ratio);
+    const poll_dmg = @max(0.0, 1.0 - pol_out.lmp);
+    const v_food_val: V4 = @splat(food_params.value);
+    const v_poll_dmg: V4 = @splat(poll_dmg);
+    const V4f = @Vector(4, f32);
+    const V8f = @Vector(8, f32);
 
-    var eff_mort_m: [104]f64 = undefined;
-    var eff_mort_f: [104]f64 = undefined;
-    for (0..104) |age| {
-        const combined_mult = food_mort[age] * poll_mort[age];
-        eff_mort_m[age] = @min(1.0, @max(0.0, base_mort_m[age] * combined_mult));
-        eff_mort_f[age] = @min(1.0, @max(0.0, base_mort_f[age] * combined_mult));
+    var rm: [104]f32 align(64) = undefined;
+    var rf: [104]f32 align(64) = undefined;
+
+    var m_age: usize = 0;
+    if (food_params.is_famine) {
+        while (m_age < 104) : (m_age += 8) {
+            const av0 = @select(f64, @as(V4, ctx.agr_curves.starvation_vulnerability[m_age..][0..4].*) > v_zero, @as(V4, ctx.agr_curves.starvation_vulnerability[m_age..][0..4].*), v_zero);
+            const av1 = @select(f64, @as(V4, ctx.agr_curves.starvation_vulnerability[m_age + 4 ..][0..4].*) > v_zero, @as(V4, ctx.agr_curves.starvation_vulnerability[m_age + 4 ..][0..4].*), v_zero);
+            const pv0 = @select(f64, @as(V4, ctx.pol_curves.vulnerability_profile[m_age..][0..4].*) > v_zero, @as(V4, ctx.pol_curves.vulnerability_profile[m_age..][0..4].*), v_zero);
+            const pv1 = @select(f64, @as(V4, ctx.pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*) > v_zero, @as(V4, ctx.pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*), v_zero);
+            const cm0 = (v_one + av0 * v_food_val) * (v_one + pv0 * v_poll_dmg);
+            const cm1 = (v_one + av1 * v_food_val) * (v_one + pv1 * v_poll_dmg);
+            const bm0: V4 = base_mort_m[m_age..][0..4].*;
+            const bm1: V4 = base_mort_m[m_age + 4 ..][0..4].*;
+            const bf0: V4 = base_mort_f[m_age..][0..4].*;
+            const bf1: V4 = base_mort_f[m_age + 4 ..][0..4].*;
+            const qm0 = bm0 * cm0;
+            const qm1 = bm1 * cm1;
+            const qf0 = bf0 * cm0;
+            const qf1 = bf1 * cm1;
+            const sm0_d = v_one - @select(f64, qm0 > v_zero, @select(f64, qm0 < v_one, qm0, v_one), v_zero);
+            const sm1_d = v_one - @select(f64, qm1 > v_zero, @select(f64, qm1 < v_one, qm1, v_one), v_zero);
+            const sf0_d = v_one - @select(f64, qf0 > v_zero, @select(f64, qf0 < v_one, qf0, v_one), v_zero);
+            const sf1_d = v_one - @select(f64, qf1 > v_zero, @select(f64, qf1 < v_one, qf1, v_one), v_zero);
+            const sm8: V8f = std.simd.join(@as(V4f, @floatCast(sm0_d)), @as(V4f, @floatCast(sm1_d)));
+            const sf8: V8f = std.simd.join(@as(V4f, @floatCast(sf0_d)), @as(V4f, @floatCast(sf1_d)));
+            rm[m_age..][0..8].* = @sqrt(sm8);
+            rf[m_age..][0..8].* = @sqrt(sf8);
+        }
+    } else {
+        while (m_age < 104) : (m_age += 8) {
+            const pv0 = @select(f64, @as(V4, ctx.pol_curves.vulnerability_profile[m_age..][0..4].*) > v_zero, @as(V4, ctx.pol_curves.vulnerability_profile[m_age..][0..4].*), v_zero);
+            const pv1 = @select(f64, @as(V4, ctx.pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*) > v_zero, @as(V4, ctx.pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*), v_zero);
+            const cm0 = v_food_val * (v_one + pv0 * v_poll_dmg);
+            const cm1 = v_food_val * (v_one + pv1 * v_poll_dmg);
+            const bm0: V4 = base_mort_m[m_age..][0..4].*;
+            const bm1: V4 = base_mort_m[m_age + 4 ..][0..4].*;
+            const bf0: V4 = base_mort_f[m_age..][0..4].*;
+            const bf1: V4 = base_mort_f[m_age + 4 ..][0..4].*;
+            const qm0 = bm0 * cm0;
+            const qm1 = bm1 * cm1;
+            const qf0 = bf0 * cm0;
+            const qf1 = bf1 * cm1;
+            const sm0_d = v_one - @select(f64, qm0 > v_zero, @select(f64, qm0 < v_one, qm0, v_one), v_zero);
+            const sm1_d = v_one - @select(f64, qm1 > v_zero, @select(f64, qm1 < v_one, qm1, v_one), v_zero);
+            const sf0_d = v_one - @select(f64, qf0 > v_zero, @select(f64, qf0 < v_one, qf0, v_one), v_zero);
+            const sf1_d = v_one - @select(f64, qf1 > v_zero, @select(f64, qf1 < v_one, qf1, v_one), v_zero);
+            const sm8: V8f = std.simd.join(@as(V4f, @floatCast(sm0_d)), @as(V4f, @floatCast(sm1_d)));
+            const sf8: V8f = std.simd.join(@as(V4f, @floatCast(sf0_d)), @as(V4f, @floatCast(sf1_d)));
+            rm[m_age..][0..8].* = @sqrt(sm8);
+            rf[m_age..][0..8].* = @sqrt(sf8);
+        }
     }
 
-    // 7. Demographics Step
-    ctx.dem.step(asfr.*, eff_mort_m, eff_mort_f);
+    const fm0 = if (food_params.is_famine) 1.0 + @max(0.0, ctx.agr_curves.starvation_vulnerability[0]) * food_params.value else food_params.value;
+    const fm103 = if (food_params.is_famine) 1.0 + @max(0.0, ctx.agr_curves.starvation_vulnerability[103]) * food_params.value else food_params.value;
+    const cm_0 = fm0 * (1.0 + @max(0.0, ctx.pol_curves.vulnerability_profile[0]) * poll_dmg);
+    const cm_103 = fm103 * (1.0 + @max(0.0, ctx.pol_curves.vulnerability_profile[103]) * poll_dmg);
+    const qm_0 = base_mort_m[0] * cm_0;
+    const qf_0 = base_mort_f[0] * cm_0;
+    const qm_103 = base_mort_m[103] * cm_103;
+    const qf_103 = base_mort_f[103] * cm_103;
+    const sm0_surv = 1.0 - (if (qm_0 > 0.0) @min(1.0, qm_0) else 0.0);
+    const sf0_surv = 1.0 - (if (qf_0 > 0.0) @min(1.0, qf_0) else 0.0);
+    const sm103_surv = 1.0 - (if (qm_103 > 0.0) @min(1.0, qm_103) else 0.0);
+    const sf103_surv = 1.0 - (if (qf_103 > 0.0) @min(1.0, qf_103) else 0.0);
+
+    // 7. Demographics Step (Zero-copy pointer dispatch reusing fused Step 1 births when clean)
+    if (dem_inputs_clean) {
+        ctx.dem.stepCleanWithRootSurvivalPtr(total_births, prev_pop, &rm, &rf, sm0_surv, sf0_surv, sm103_surv, sf103_surv, Demographics.DEFAULT_SEX_RATIO_AT_BIRTH);
+    } else {
+        ctx.dem.stepWithRootSurvivalPtr(asfr, &rm, &rf, sm0_surv, sf0_surv, sm103_surv, sf103_surv, Demographics.DEFAULT_SEX_RATIO_AT_BIRTH);
+    }
 
     return .{
         .total_pop = ctx.dem.state.total_pop,

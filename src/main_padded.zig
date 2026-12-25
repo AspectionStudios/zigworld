@@ -8,6 +8,8 @@ const agriculture = @import("agriculture.zig");
 const finance = @import("finance.zig");
 const climate = @import("climate.zig");
 const agents = @import("agents.zig");
+const empirical = @import("empirical_data.zig");
+const assimilation = @import("assimilation.zig");
 
 const Demographics = population.Demographics;
 const EconomyEngine = economy.EconomyEngine;
@@ -28,22 +30,134 @@ pub inline fn assertDemographicSafety(dem: *const Demographics) void {
     std.debug.assert(dem.state.deaths >= 0.0);
 }
 
+const OutputFormat = assimilation.ForecastOutputFormat;
+const ForecastCliConfig = assimilation.ForecastCliConfig;
+
+fn printUsage(writer: anytype) !void {
+    try writer.print(
+        \\Usage: zigworld [OPTIONS]
+        \\
+        \\Modes:
+        \\  (default)             Zero-heap L1-resident unified 5-sector benchmark (10,000 runs)
+        \\  --agents              Enable 10,000,000-household spatial ECS (1 run)
+        \\  --forecast            Run strictly causal PlanetaryAssimilatedState + ConformalCalibrator forecast
+        \\
+        \\Forecast Options (require --forecast):
+        \\  --origin <yr>         Assimilation origin year (default: 2023, valid: 1960..2026)
+        \\  --horizon <yrs>       Forecast horizon in years (default: 10, valid: 1..200)
+        \\  --scenario <name>     Counterfactual policy preset (default: baseline_bau):
+        \\                          baseline_bau, green_transition, demographic_education,
+        \\                          circular_agriculture, combined_sustainability
+        \\  --finance             Enable endogenous FinanceEngine macroeconomic coupling
+        \\  --csv                 Emit machine-readable CSV output
+        \\  --json                Emit machine-readable JSON output
+        \\  --help, -h            Show this help message and exit
+        \\
+    , .{});
+}
+
+fn failCli(comptime fmt: []const u8, args: anytype) noreturn {
+    const stderr = std.io.getStdErr().writer();
+    stderr.print("Error: " ++ fmt ++ "\nRun with --help for usage.\n", args) catch {};
+    std.process.exit(1);
+}
+
+noinline fn runForecastCli(cfg: ForecastCliConfig) !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const alloc = gpa.allocator();
+
+    const ds = try empirical.EmpiricalDataset.load(alloc);
+    defer ds.deinit(alloc);
+
+    var bw = std.io.bufferedWriter(std.io.getStdOut().writer());
+    try assimilation.writeForecastOutput(bw.writer(), ds, cfg);
+    try bw.flush();
+}
+
 pub fn main() !void {
     const stdout = std.io.getStdOut().writer();
 
     // Parse optional CLI flags using a stack buffer (zero heap allocation in default mode):
     //   --agents    Enable 10,000,000-household spatial ECS (heap-allocated ~280 MB, 1 run)
+    //   --forecast  Run calibrated PlanetaryAssimilatedState + ConformalCalibrator forecast
     //   (default)   Zero-heap, L1-resident unified 5-sector benchmark (10,000 runs)
     var use_agents = false;
+    var use_forecast = false;
+    var saw_forecast_opt = false;
+    var saw_csv = false;
+    var saw_json = false;
+    var forecast_cfg = ForecastCliConfig{};
+
     var arg_buf: [4096]u8 = undefined;
     var arg_fba = std.heap.FixedBufferAllocator.init(&arg_buf);
-    var arg_it = try std.process.argsWithAllocator(arg_fba.allocator());
+    var arg_it = std.process.argsWithAllocator(arg_fba.allocator()) catch {
+        failCli("command-line arguments exceed stack buffer", .{});
+    };
     defer arg_it.deinit();
     _ = arg_it.skip();
     while (arg_it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--agents")) {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printUsage(stdout);
+            return;
+        } else if (std.mem.eql(u8, arg, "--agents")) {
             use_agents = true;
+        } else if (std.mem.eql(u8, arg, "--forecast")) {
+            use_forecast = true;
+        } else if (std.mem.eql(u8, arg, "--origin")) {
+            saw_forecast_opt = true;
+            const val = arg_it.next() orelse failCli("missing value for --origin (expected 1960..2026)", .{});
+            const parsed = std.fmt.parseInt(u16, val, 10) catch failCli("invalid --origin '{s}' (expected integer 1960..2026)", .{val});
+            if (parsed < empirical.EMP_START_YEAR or parsed > empirical.EMP_END_YEAR) {
+                failCli("--origin {d} out of range (valid: {d}..{d})", .{ parsed, empirical.EMP_START_YEAR, empirical.EMP_END_YEAR });
+            }
+            forecast_cfg.origin_year = parsed;
+        } else if (std.mem.eql(u8, arg, "--horizon")) {
+            saw_forecast_opt = true;
+            const val = arg_it.next() orelse failCli("missing value for --horizon (expected 1..200)", .{});
+            const parsed = std.fmt.parseInt(u16, val, 10) catch failCli("invalid --horizon '{s}' (expected integer 1..200)", .{val});
+            if (parsed < 1 or parsed > 200) {
+                failCli("--horizon {d} out of range (valid: 1..200)", .{parsed});
+            }
+            forecast_cfg.horizon = parsed;
+        } else if (std.mem.eql(u8, arg, "--scenario")) {
+            saw_forecast_opt = true;
+            const val = arg_it.next() orelse failCli("missing value for --scenario", .{});
+            const pol = assimilation.PolicyScenario.fromName(val) orelse failCli(
+                "unknown --scenario '{s}' (valid: baseline_bau, green_transition, demographic_education, circular_agriculture, combined_sustainability)",
+                .{val},
+            );
+            forecast_cfg.scenario_name = assimilation.PolicyScenario.canonicalName(val).?;
+            forecast_cfg.policy = pol;
+        } else if (std.mem.eql(u8, arg, "--finance")) {
+            saw_forecast_opt = true;
+            forecast_cfg.enable_finance = true;
+        } else if (std.mem.eql(u8, arg, "--csv")) {
+            saw_forecast_opt = true;
+            saw_csv = true;
+            forecast_cfg.format = .csv;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            saw_forecast_opt = true;
+            saw_json = true;
+            forecast_cfg.format = .json;
+        } else {
+            failCli("unknown argument '{s}'", .{arg});
         }
+    }
+
+    if (use_agents and use_forecast) {
+        failCli("--agents and --forecast cannot be combined", .{});
+    }
+    if (saw_csv and saw_json) {
+        failCli("--csv and --json are mutually exclusive", .{});
+    }
+    if (saw_forecast_opt and !use_forecast) {
+        failCli("forecast options (--origin/--horizon/--scenario/--finance/--csv/--json) require --forecast", .{});
+    }
+
+    if (use_forecast) {
+        try runForecastCli(forecast_cfg);
+        return;
     }
 
     try stdout.print("=== Zigworld (PyWorld5) Unified 5-Sector Engine Benchmark ===\n", .{});
@@ -135,6 +249,12 @@ pub fn main() !void {
     var last_fin_out = fin.step();
     var last_clim_out = clim.step(initial_econ.energy_twh, 1.0);
 
+    // Precompute hardware-aligned loop-invariant lp * vul curve once outside the hot loop (zero heap)
+    var lp_vul: [104]f64 align(64) = undefined;
+    for (0..104) |i| {
+        lp_vul[i] = econ_curves.labor_participation[i] * fin_curves.unemployment_vulnerability[i];
+    }
+
     for (0..num_simulations) |_| {
         // Reset state for each independent simulation run (Zero heap allocation in loop)
         dem.loadInitialData(calib.init_m, calib.init_f);
@@ -152,26 +272,65 @@ pub fn main() !void {
             last_fin_out = fin.step();
             const u_mult = last_fin_out.unemployment_multiplier;
 
-            // STEP 1: Demographic Aggregation (Single-pass hardware-aligned Collision-Zone scan)
+            // STEP 1: Demographic Aggregation + Fused Births (Single-pass 2x-unrolled 4-wide SIMD scan)
             const total_pop = dem.state.total_pop;
-            var total_labor: f64 = 0.0;
-            var total_food_demand: f64 = 0.0;
-            var total_energy: f64 = 0.0;
-            var total_rsc_pop: f64 = 0.0;
+            const V4 = @Vector(4, f64);
+            const v_zero: V4 = @splat(0.0);
+            const u_drop = 1.0 - u_mult;
+            const v_u_drop: V4 = @splat(u_drop);
 
-            for (0..104) |age| {
-                const cohort_pop = dem.state.males[age] + dem.state.females[age];
+            var v_labor0: V4 = v_zero;
+            var v_labor1: V4 = v_zero;
+            var v_food0: V4 = v_zero;
+            var v_food1: V4 = v_zero;
+            var v_energy0: V4 = v_zero;
+            var v_energy1: V4 = v_zero;
+            var v_rsc0: V4 = v_zero;
+            var v_rsc1: V4 = v_zero;
+            var v_births0: V4 = v_zero;
+            var v_births1: V4 = v_zero;
 
-                // Hardware-aligned unemployment vulnerability
-                const vul = fin_curves.unemployment_vulnerability[age];
-                const loss = (1.0 - u_mult) * vul;
-                const eff_labor_mult = @max(0.0, 1.0 - loss);
+            // FinanceEngine clamps u_mult in [0.5, 1.2] and default vul <= 1.5, so 1 - u_drop * vul >= 0.25 > 0.
+            // lp * (1 - u_drop * vul) = lp - u_drop * (lp * vul), eliminating per-vector max/clamp ops.
+            // Births (females * asfr) reuse already-loaded f0/f1 registers, removing a full pass in Step 7.
+            var age: usize = 0;
+            while (age < 104) : (age += 8) {
+                const m0: V4 = dem.state.males[age..][0..4].*;
+                const f0: V4 = dem.state.females[age..][0..4].*;
+                const m1: V4 = dem.state.males[age + 4 ..][0..4].*;
+                const f1: V4 = dem.state.females[age + 4 ..][0..4].*;
+                const pop0 = m0 + f0;
+                const pop1 = m1 + f1;
 
-                total_labor += cohort_pop * (econ_curves.labor_participation[age] * eff_labor_mult);
-                total_food_demand += cohort_pop * agr_curves.food_demand_profile[age];
-                total_energy += cohort_pop * econ_curves.energy_demand_profile[age];
-                total_rsc_pop += cohort_pop * rsc_curves.resource_usage_profile[age];
+                const lp0: V4 = econ_curves.labor_participation[age..][0..4].*;
+                const lp1: V4 = econ_curves.labor_participation[age + 4 ..][0..4].*;
+                const lpv0: V4 = lp_vul[age..][0..4].*;
+                const lpv1: V4 = lp_vul[age + 4 ..][0..4].*;
+                const fd0: V4 = agr_curves.food_demand_profile[age..][0..4].*;
+                const fd1: V4 = agr_curves.food_demand_profile[age + 4 ..][0..4].*;
+                const ed0: V4 = econ_curves.energy_demand_profile[age..][0..4].*;
+                const ed1: V4 = econ_curves.energy_demand_profile[age + 4 ..][0..4].*;
+                const rp0: V4 = rsc_curves.resource_usage_profile[age..][0..4].*;
+                const rp1: V4 = rsc_curves.resource_usage_profile[age + 4 ..][0..4].*;
+                const as0: V4 = vitals.asfr[age..][0..4].*;
+                const as1: V4 = vitals.asfr[age + 4 ..][0..4].*;
+
+                v_labor0 += pop0 * (lp0 - v_u_drop * lpv0);
+                v_labor1 += pop1 * (lp1 - v_u_drop * lpv1);
+                v_food0 += pop0 * fd0;
+                v_food1 += pop1 * fd1;
+                v_energy0 += pop0 * ed0;
+                v_energy1 += pop1 * ed1;
+                v_rsc0 += pop0 * rp0;
+                v_rsc1 += pop1 * rp1;
+                v_births0 += f0 * as0;
+                v_births1 += f1 * as1;
             }
+            const total_labor = @reduce(.Add, v_labor0 + v_labor1);
+            const total_food_demand = @reduce(.Add, v_food0 + v_food1);
+            var total_energy = @reduce(.Add, v_energy0 + v_energy1);
+            const total_rsc_pop = @reduce(.Add, v_rsc0 + v_rsc1);
+            const total_births = @reduce(.Add, v_births0 + v_births1);
 
             // STEP 0.5: Optional Micro-Agents (Spatial Household ECS)
             if (agent_sys) |sys| {
@@ -225,22 +384,84 @@ pub fn main() !void {
             // STEP 5: Pollution Step (3rd-Order Delay3 and Assimilation ODE)
             last_pol_out = pol.step(total_pop, last_rsc_out.pcrum, last_agr_out.aiph, last_agr_out.arable_land, 1.0);
 
-            // STEP 6: Collision-Zone Demographic Interface (Composite Mortality Composition)
-            const food_mort = AgricultureEngine.calculateMortalityMultiplier(last_agr_out.food_ratio, &agr_curves.starvation_vulnerability);
-            const poll_mort = PollutionEngine.calculateMortalityMultiplier(last_pol_out.ppolx, &pol_curves.vulnerability_profile);
+            // STEP 6: Collision-Zone Demographic Interface (Fused 4-wide f64 Composite Mortality -> 8-wide f32 Root-Survival)
+            // Computes (1.0 - clamp(base * food * poll, 0.0, 1.0)) in full f64 precision before casting to f32
+            // for 8-wide sqrtps (matching population_padded.zig and e2e_harness.zig bit-for-bit), while
+            // extracting exact f64 endpoint survivals for age 0 (infant Lexis separation) and age 103+.
+            const food_params = AgricultureEngine.mortalityParams(last_agr_out.food_ratio);
+            const poll_dmg = @max(0.0, 1.0 - last_pol_out.lmp);
+            const v_one: V4 = @splat(1.0);
+            const v_food_val: V4 = @splat(food_params.value);
+            const v_poll_dmg: V4 = @splat(poll_dmg);
+            const V4f = @Vector(4, f32);
+            const V8f = @Vector(8, f32);
 
-            var eff_mort_m: [104]f64 = undefined;
-            var eff_mort_f: [104]f64 = undefined;
+            var rm: [104]f32 align(64) = undefined;
+            var rf: [104]f32 align(64) = undefined;
+            var sm0_surv: f64 = 1.0;
+            var sf0_surv: f64 = 1.0;
+            var sm103_surv: f64 = 1.0;
+            var sf103_surv: f64 = 1.0;
 
-            // Strict mathematical clamping to [0.0, 1.0] prevents negative population under severe famine/pollution
-            for (0..104) |age| {
-                const combined_mult = food_mort[age] * poll_mort[age];
-                eff_mort_m[age] = @min(1.0, @max(0.0, vitals.base_mort_m[age] * combined_mult));
-                eff_mort_f[age] = @min(1.0, @max(0.0, vitals.base_mort_f[age] * combined_mult));
+            var m_age: usize = 0;
+            if (food_params.is_famine) {
+                while (m_age < 104) : (m_age += 8) {
+                    const av0: V4 = agr_curves.starvation_vulnerability[m_age..][0..4].*;
+                    const av1: V4 = agr_curves.starvation_vulnerability[m_age + 4 ..][0..4].*;
+                    const pv0: V4 = pol_curves.vulnerability_profile[m_age..][0..4].*;
+                    const pv1: V4 = pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*;
+                    const cm0 = (v_one + av0 * v_food_val) * (v_one + pv0 * v_poll_dmg);
+                    const cm1 = (v_one + av1 * v_food_val) * (v_one + pv1 * v_poll_dmg);
+                    const bm0: V4 = vitals.base_mort_m[m_age..][0..4].*;
+                    const bm1: V4 = vitals.base_mort_m[m_age + 4 ..][0..4].*;
+                    const bf0: V4 = vitals.base_mort_f[m_age..][0..4].*;
+                    const bf1: V4 = vitals.base_mort_f[m_age + 4 ..][0..4].*;
+                    const sm0_d = v_one - @min(v_one, @max(v_zero, bm0 * cm0));
+                    const sm1_d = v_one - @min(v_one, @max(v_zero, bm1 * cm1));
+                    const sf0_d = v_one - @min(v_one, @max(v_zero, bf0 * cm0));
+                    const sf1_d = v_one - @min(v_one, @max(v_zero, bf1 * cm1));
+                    if (m_age == 0) {
+                        sm0_surv = sm0_d[0];
+                        sf0_surv = sf0_d[0];
+                    } else if (m_age == 96) {
+                        sm103_surv = sm1_d[3];
+                        sf103_surv = sf1_d[3];
+                    }
+                    const sm8: V8f = std.simd.join(@as(V4f, @floatCast(sm0_d)), @as(V4f, @floatCast(sm1_d)));
+                    const sf8: V8f = std.simd.join(@as(V4f, @floatCast(sf0_d)), @as(V4f, @floatCast(sf1_d)));
+                    rm[m_age..][0..8].* = @sqrt(sm8);
+                    rf[m_age..][0..8].* = @sqrt(sf8);
+                }
+            } else {
+                while (m_age < 104) : (m_age += 8) {
+                    const pv0: V4 = pol_curves.vulnerability_profile[m_age..][0..4].*;
+                    const pv1: V4 = pol_curves.vulnerability_profile[m_age + 4 ..][0..4].*;
+                    const cm0 = v_food_val * (v_one + pv0 * v_poll_dmg);
+                    const cm1 = v_food_val * (v_one + pv1 * v_poll_dmg);
+                    const bm0: V4 = vitals.base_mort_m[m_age..][0..4].*;
+                    const bm1: V4 = vitals.base_mort_m[m_age + 4 ..][0..4].*;
+                    const bf0: V4 = vitals.base_mort_f[m_age..][0..4].*;
+                    const bf1: V4 = vitals.base_mort_f[m_age + 4 ..][0..4].*;
+                    const sm0_d = v_one - @min(v_one, @max(v_zero, bm0 * cm0));
+                    const sm1_d = v_one - @min(v_one, @max(v_zero, bm1 * cm1));
+                    const sf0_d = v_one - @min(v_one, @max(v_zero, bf0 * cm0));
+                    const sf1_d = v_one - @min(v_one, @max(v_zero, bf1 * cm1));
+                    if (m_age == 0) {
+                        sm0_surv = sm0_d[0];
+                        sf0_surv = sf0_d[0];
+                    } else if (m_age == 96) {
+                        sm103_surv = sm1_d[3];
+                        sf103_surv = sf1_d[3];
+                    }
+                    const sm8: V8f = std.simd.join(@as(V4f, @floatCast(sm0_d)), @as(V4f, @floatCast(sm1_d)));
+                    const sf8: V8f = std.simd.join(@as(V4f, @floatCast(sf0_d)), @as(V4f, @floatCast(sf1_d)));
+                    rm[m_age..][0..8].* = @sqrt(sm8);
+                    rf[m_age..][0..8].* = @sqrt(sf8);
+                }
             }
 
-            // STEP 7: Demographics Step (Single-year UN-style ASFR & clamped age-specific mortality)
-            dem.step(vitals.asfr, eff_mort_m, eff_mort_f);
+            // STEP 7: Demographics Step (Zero-copy in-place backward aging reusing fused Step 1 births)
+            dem.stepCleanWithRootSurvivalPtr(total_births, total_pop, &rm, &rf, sm0_surv, sf0_surv, sm103_surv, sf103_surv, Demographics.DEFAULT_SEX_RATIO_AT_BIRTH);
 
             // Safety assertion: check cohort non-negativity
             assertDemographicSafety(&dem);
@@ -269,7 +490,7 @@ pub fn main() !void {
 
     try stdout.print("\nPerformance Results:\n", .{});
     try stdout.print("  Total Time for {d} runs (103 years each): {d:.2} milliseconds\n", .{ num_simulations, elapsed_ns / 1_000_000.0 });
-    try stdout.print("  Average time per 103-year simulation: {d:.2} microseconds\n", .{ (elapsed_ns / @as(f64, @floatFromInt(num_simulations))) / 1000.0 });
+    try stdout.print("  Average time per 103-year simulation: {d:.2} microseconds\n", .{(elapsed_ns / @as(f64, @floatFromInt(num_simulations))) / 1000.0});
     try stdout.print("  Average time per 1-year step: {d:.2} nanoseconds\n", .{ns_per_step});
 
     try stdout.print("\nFinal Population of last run (Year 103): {d:.2} million\n", .{dem.state.total_pop / 1_000_000.0});
@@ -303,7 +524,7 @@ pub fn main() !void {
             total_savings += sys.savings[i];
         }
         try stdout.print("  Micro-Agents Employed: {d:.0} / {d}\n", .{ total_employed, agents.NUM_HOUSEHOLDS });
-        try stdout.print("  Average Household Savings: ${d:.2}\n", .{ total_savings / @as(f64, @floatFromInt(agents.NUM_HOUSEHOLDS)) });
+        try stdout.print("  Average Household Savings: ${d:.2}\n", .{total_savings / @as(f64, @floatFromInt(agents.NUM_HOUSEHOLDS))});
     }
 
     // Honest Demographic Safety & Memory Verification Report

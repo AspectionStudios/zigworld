@@ -710,3 +710,477 @@ test "Tier 2 Empirical: PlanetaryAssimilatedState scale-invariant energy, tiny-u
         }
     }
 }
+
+test "Tier 2 Empirical: Criterion 1A structural decarbonization & 13-curve weighted total regression gates" {
+    const ds = try EmpiricalDataset.load(std.testing.allocator);
+    defer ds.deinit(std.testing.allocator);
+
+    const wt = backtest.runWholeTree13CurveBacktest(ds, 20);
+    // Criterion 1A strict gates (down from baseline nrur=0.0352, weighted_total=0.0167)
+    try std.testing.expect(wt.nrur_energy < 0.025);
+    try std.testing.expect(wt.weighted_total < 0.0145);
+    try std.testing.expect(wt.ppolx_co2 < 0.008);
+    try std.testing.expect(wt.fpc < 0.006);
+    try std.testing.expect(wt.io < 0.032);
+    try std.testing.expect(wt.so < 0.024);
+
+    // Physical IO -> Energy collapse invariant must hold even when energy_k_e_w3 == 0.0
+    {
+        var p0 = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2014, .energy_k_e_w3 = 0.0 });
+        p0.rsc.state.remaining_resources = 0.0;
+        const pt = p0.step();
+        try std.testing.expectEqual(@as(f64, 1.0), pt.fcaor);
+        try std.testing.expectEqual(@as(f64, 0.0), pt.io_const_usd);
+        try std.testing.expectEqual(@as(f64, 0.0), pt.fossil_twh);
+    }
+
+    // Smooth Kaya transition across 1996..2004 (n_ei_pairs crossing 6..14) with no abrupt step cliff
+    {
+        var prev_ke: f64 = 0.0;
+        for (1996..2005) |ou| {
+            const orig: u16 = @intCast(ou);
+            var p = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = orig });
+            try std.testing.expect(p.energy_k_e_w3 >= prev_ke);
+            prev_ke = p.energy_k_e_w3;
+            const pt1 = p.step();
+            try std.testing.expect(std.math.isFinite(pt1.fossil_twh) and pt1.fossil_twh > 0.0);
+        }
+    }
+}
+
+test "Tier 2 Empirical: Criterion 1B strictly causal conformal P10/P50/P90 zero-leakage, coverage & non-degeneracy" {
+    const clean = try EmpiricalDataset.load(std.testing.allocator);
+    defer clean.deinit(std.testing.allocator);
+
+    const ConformalCalibrator = zw.assimilation.ConformalCalibrator;
+    const ConformalCurve = zw.assimilation.ConformalCurve;
+    const num_curves = zw.assimilation.CONFORMAL_NUM_CURVES;
+
+    // 1. Strict bit-identical zero-leakage proof: poisoning ALL observations > origin_year leaves
+    //    every P10, P50, and P90 value across all 9 curves x all horizons bit-identical.
+    for ([_]u16{ 2014, 2018 }) |orig| {
+        const poisoned = try EmpiricalDataset.load(std.testing.allocator);
+        defer poisoned.deinit(std.testing.allocator);
+        poisonAfterOrigin(poisoned, orig);
+
+        const fc_clean = ConformalCalibrator.forecastWithBands(clean, .{
+            .origin_year = orig,
+            .horizon_len = 11,
+            .spinup_years = 20,
+            .cal_window_years = 20,
+            .alpha = 0.20,
+        });
+        const fc_pois = ConformalCalibrator.forecastWithBands(poisoned, .{
+            .origin_year = orig,
+            .horizon_len = 11,
+            .spinup_years = 20,
+            .cal_window_years = 20,
+            .alpha = 0.20,
+        });
+
+        try std.testing.expectEqual(fc_clean.origin_year, fc_pois.origin_year);
+        try std.testing.expectEqual(fc_clean.horizon_len, fc_pois.horizon_len);
+        for (0..fc_clean.horizon_len) |hi| {
+            try std.testing.expectEqual(fc_clean.points[hi].year, fc_pois.points[hi].year);
+            for (0..num_curves) |ci| {
+                const curve: ConformalCurve = @enumFromInt(ci);
+                const bc = fc_clean.points[hi].bandFor(curve);
+                const bp = fc_pois.points[hi].bandFor(curve);
+                try std.testing.expectEqual(bc.p10, bp.p10);
+                try std.testing.expectEqual(bc.p50, bp.p50);
+                try std.testing.expectEqual(bc.p90, bp.p90);
+                // Strict non-degeneracy & finiteness: 0 < P10 < P50 < P90
+                try std.testing.expect(std.math.isFinite(bc.p10) and bc.p10 > 0.0);
+                try std.testing.expect(std.math.isFinite(bc.p50) and bc.p50 > bc.p10);
+                try std.testing.expect(std.math.isFinite(bc.p90) and bc.p90 > bc.p50);
+            }
+        }
+    }
+
+    // 2. Out-of-sample probabilistic backtest (origins 2014..2022 -> held-out 2015..2023):
+    //    empirical 80%-interval coverage MUST lie in [70%, 92%], with tight proper scoring rules.
+    const prob_rep = backtest.runProbabilisticConformalBacktest(clean, 20);
+    try std.testing.expect(prob_rep.total_evals >= 350);
+    try std.testing.expect(prob_rep.overall_coverage_pct >= 70.0 and prob_rep.overall_coverage_pct <= 92.0);
+    try std.testing.expect(std.math.isFinite(prob_rep.mean_norm_pinball) and prob_rep.mean_norm_pinball > 0.0 and prob_rep.mean_norm_pinball < 0.02);
+    try std.testing.expect(std.math.isFinite(prob_rep.mean_norm_winkler) and prob_rep.mean_norm_winkler > 0.0 and prob_rep.mean_norm_winkler < 0.25);
+
+    // 3. Edge-case origins (1960, 1961, 1962, 1995, 2025, 2026) and adversarial configs
+    for ([_]u16{ 1960, 1961, 1962, 1995, 2025, 2026 }) |orig| {
+        const fc = ConformalCalibrator.forecastWithBands(clean, .{
+            .origin_year = orig,
+            .horizon_len = if (orig == 1960) 0 else if (orig == 2026) 99 else 5,
+            .cal_window_years = if (orig == 1961) 1000 else if (orig == 2025) 0 else 20,
+            .alpha = if (orig == 1962) std.math.nan(f64) else if (orig == 1961) 0.0 else if (orig == 2025) 1.0 else 0.20,
+        });
+        try std.testing.expect(fc.horizon_len >= 1 and fc.horizon_len <= zw.assimilation.CONFORMAL_MAX_HORIZON);
+        for (0..fc.horizon_len) |hi| {
+            for (0..num_curves) |ci| {
+                const b = fc.points[hi].bandFor(@enumFromInt(ci));
+                try std.testing.expect(std.math.isFinite(b.p10) and std.math.isFinite(b.p50) and std.math.isFinite(b.p90));
+                try std.testing.expect(b.p10 > 0.0 and b.p10 < b.p50 and b.p50 < b.p90);
+            }
+        }
+    }
+
+    // 4. Direct makeBand beyond horizon_len must remain strictly non-degenerate, and alpha monotonicity holds
+    {
+        const cal_short = ConformalCalibrator.calibrate(clean, .{ .origin_year = 2014, .horizon_len = 5, .alpha = 0.20 });
+        for (0..num_curves) |ci| {
+            const b_ext = cal_short.makeBand(@enumFromInt(ci), 7, 100.0);
+            try std.testing.expect(std.math.isFinite(b_ext.p10) and std.math.isFinite(b_ext.p90));
+            try std.testing.expect(b_ext.p10 > 0.0 and b_ext.p10 < b_ext.p50 and b_ext.p50 < b_ext.p90);
+        }
+
+        const cal_95 = ConformalCalibrator.calibrate(clean, .{ .origin_year = 2014, .horizon_len = 5, .alpha = 0.05 });
+        const cal_50 = ConformalCalibrator.calibrate(clean, .{ .origin_year = 2014, .horizon_len = 5, .alpha = 0.50 });
+        for (0..num_curves) |ci| {
+            for (0..5) |hi| {
+                try std.testing.expect(cal_95.log_radii[ci][hi] >= cal_short.log_radii[ci][hi]);
+                try std.testing.expect(cal_short.log_radii[ci][hi] >= cal_50.log_radii[ci][hi]);
+            }
+        }
+    }
+
+    // 5. All-NaN macro columns + negative-infinity alpha resilience
+    {
+        const ds_nan = try EmpiricalDataset.load(std.testing.allocator);
+        defer ds_nan.deinit(std.testing.allocator);
+        for (&ds_nan.rows) |*r| {
+            r.io_const = std.math.nan(f64);
+            r.so_const = std.math.nan(f64);
+            r.fpc_kcal = std.math.nan(f64);
+            r.co2_above_280 = std.math.nan(f64);
+            r.fossil_twh = std.math.nan(f64);
+        }
+        const fc_nan = ConformalCalibrator.forecastWithBands(ds_nan, .{
+            .origin_year = 2014,
+            .horizon_len = 5,
+            .cal_window_years = 0,
+            .alpha = -std.math.inf(f64),
+        });
+        for (0..fc_nan.horizon_len) |hi| {
+            for (0..num_curves) |ci| {
+                const b = fc_nan.points[hi].bandFor(@enumFromInt(ci));
+                try std.testing.expect(std.math.isFinite(b.p10) and std.math.isFinite(b.p50) and std.math.isFinite(b.p90));
+                try std.testing.expect(b.p10 > 0.0 and b.p10 < b.p50 and b.p50 < b.p90);
+            }
+        }
+    }
+}
+
+test "Tier 2 Empirical: Criterion 1C PolicyScenario bit-identity, 200-yr stability & strict physical monotonicity" {
+    const ds = try EmpiricalDataset.load(std.testing.allocator);
+    defer ds.deinit(std.testing.allocator);
+
+    const PolicyScenario = zw.assimilation.PolicyScenario;
+
+    // 1. baseline_bau MUST be bit-identical to PlanetaryAssimilatedState.step() across all fields for 100 years
+    {
+        var p_step = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2023, .spinup_years = 20 });
+        var p_bau = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2023, .spinup_years = 20 });
+        for (0..100) |_| {
+            const a = p_step.step();
+            const b = p_bau.stepWithPolicy(PolicyScenario.baseline_bau, 1.0, 1.0);
+            try std.testing.expectEqual(a.year, b.year);
+            try std.testing.expectEqual(a.pop, b.pop);
+            try std.testing.expectEqual(a.p1, b.p1);
+            try std.testing.expectEqual(a.p4, b.p4);
+            try std.testing.expectEqual(a.cbr, b.cbr);
+            try std.testing.expectEqual(a.cdr, b.cdr);
+            try std.testing.expectEqual(a.le, b.le);
+            try std.testing.expectEqual(a.io_const_usd, b.io_const_usd);
+            try std.testing.expectEqual(a.so_const_usd, b.so_const_usd);
+            try std.testing.expectEqual(a.fpc_kcal, b.fpc_kcal);
+            try std.testing.expectEqual(a.co2_above_280_ppm, b.co2_above_280_ppm);
+            try std.testing.expectEqual(a.fossil_twh, b.fossil_twh);
+            try std.testing.expectEqual(a.temperature_anomaly, b.temperature_anomaly);
+            try std.testing.expectEqual(a.food_ratio, b.food_ratio);
+            try std.testing.expectEqual(a.fcaor, b.fcaor);
+            try std.testing.expectEqual(a.nrfr, b.nrfr);
+            try std.testing.expectEqual(a.ppolx, b.ppolx);
+        }
+    }
+
+    // 2. All 5 named presets + adversarial NaN/Inf policy stay strictly finite & bounded over 200 years
+    {
+        const nan = std.math.nan(f64);
+        const pinf = std.math.inf(f64);
+        const policies = [_]PolicyScenario{
+            PolicyScenario.baseline_bau,
+            PolicyScenario.green_transition,
+            PolicyScenario.demographic_education,
+            PolicyScenario.circular_agriculture,
+            PolicyScenario.combined_sustainability,
+            .{
+                .decarb_rate_per_yr = nan,
+                .carbon_intensity_mult = pinf,
+                .resource_usage_mult = -pinf,
+                .agr_yield_bonus_per_yr = pinf,
+                .soil_degradation_mult = nan,
+                .fert_transition_shift_per_yr = -pinf,
+                .mort_improvement_shift_per_yr = pinf,
+                .clean_efficiency_mult = nan,
+            },
+        };
+        for (policies) |pol| {
+            var planet = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2023, .spinup_years = 20 });
+            for (0..200) |_| {
+                const pt = planet.stepWithPolicy(pol, 1.0, 1.0);
+                try std.testing.expect(std.math.isFinite(pt.pop) and pt.pop > 0.0 and pt.pop < 16.0e9);
+                try std.testing.expect(std.math.isFinite(pt.le) and pt.le > 10.0 and pt.le < 115.0);
+                try std.testing.expect(std.math.isFinite(pt.io_const_usd) and pt.io_const_usd >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.so_const_usd) and pt.so_const_usd >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.fpc_kcal) and pt.fpc_kcal >= 0.0 and pt.fpc_kcal < 50_000.0);
+                try std.testing.expect(std.math.isFinite(pt.co2_above_280_ppm) and pt.co2_above_280_ppm >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.fossil_twh) and pt.fossil_twh >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.temperature_anomaly) and pt.temperature_anomaly < 15.0);
+                try std.testing.expect(std.math.isFinite(pt.food_ratio) and pt.food_ratio >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.nrfr) and pt.nrfr >= 0.0 and pt.nrfr <= 1.0);
+            }
+        }
+    }
+
+    // 3. Strict physical monotonicity over 100-year horizon (2025..2125 from origin 2023)
+    {
+        const summaries = backtest.runAllPolicyScenarios(ds, 20);
+        const bau = summaries[0];
+        const green = summaries[1];
+        const demo = summaries[2];
+        const circ = summaries[3];
+        const comb = summaries[4];
+
+        // green_transition lowers peak CO2 & warming vs baseline_bau
+        try std.testing.expect(green.peak_co2_ppm < bau.peak_co2_ppm - 30.0);
+        try std.testing.expect(green.peak_temp_c < bau.peak_temp_c - 0.30);
+
+        // demographic_education lowers peak pop & improves life expectancy vs baseline_bau
+        try std.testing.expect(demo.peak_pop < bau.peak_pop - 0.10e9);
+        try std.testing.expect(demo.end_le > bau.end_le + 5.0);
+
+        // circular_agriculture improves remaining resources (nrfr) & long-horizon food_ratio vs baseline_bau
+        try std.testing.expect(circ.end_nrfr > bau.end_nrfr + 0.30);
+        try std.testing.expect(circ.min_food_ratio > bau.min_food_ratio + 0.30);
+        try std.testing.expect(circ.mean_food_ratio > bau.mean_food_ratio + 0.15);
+
+        // combined_sustainability beats baseline_bau across climate, resources, food, and demographics
+        try std.testing.expect(comb.peak_co2_ppm < bau.peak_co2_ppm - 30.0);
+        try std.testing.expect(comb.peak_temp_c < bau.peak_temp_c - 0.30);
+        try std.testing.expect(comb.end_nrfr > bau.end_nrfr + 0.30);
+        try std.testing.expect(comb.min_food_ratio > bau.min_food_ratio + 0.30);
+        try std.testing.expect(comb.mean_food_ratio > bau.mean_food_ratio + 0.15);
+        try std.testing.expect(comb.peak_pop < bau.peak_pop);
+        try std.testing.expect(comb.end_le > bau.end_le + 5.0);
+    }
+
+    // 4. 500-year multi-century stability (no policy-induced demographic extinction or kcal explosion)
+    //    plus extreme shock + resource-exhaustion collapse invariance across all 5 presets
+    {
+        const presets = [_]PolicyScenario{
+            PolicyScenario.baseline_bau,
+            PolicyScenario.green_transition,
+            PolicyScenario.demographic_education,
+            PolicyScenario.circular_agriculture,
+            PolicyScenario.combined_sustainability,
+        };
+        for (presets, 0..) |pol, idx| {
+            var p500 = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2023, .spinup_years = 20 });
+            var last_pt: zw.assimilation.PlanetaryPoint = undefined;
+            for (0..500) |_| {
+                last_pt = p500.stepWithPolicy(pol, 1.0, 1.0);
+                try std.testing.expect(std.math.isFinite(last_pt.pop) and last_pt.pop > 1.0e8 and last_pt.pop < 16.0e9);
+                try std.testing.expect(std.math.isFinite(last_pt.le) and last_pt.le > 10.0 and last_pt.le < 95.0);
+                try std.testing.expect(std.math.isFinite(last_pt.fpc_kcal) and last_pt.fpc_kcal >= 0.0 and last_pt.fpc_kcal < 100_000.0);
+            }
+            if (idx == 4) {
+                try std.testing.expect(last_pt.pop > 5.0e8);
+            }
+
+            // Combined extreme shock + resource exhaustion must enforce exact IO -> Energy collapse
+            var p_sh = PlanetaryAssimilatedState.assimilate(ds, .{ .origin_year = 2023, .spinup_years = 20 });
+            for (0..40) |t| {
+                if (t == 5) p_sh.rsc.state.remaining_resources = 0.0;
+                const fm: f64 = if (t >= 10 and t < 15) 0.2 else 1.0;
+                const mm: f64 = if (t >= 20 and t < 25) 10.0 else 1.0;
+                const pt = p_sh.stepWithPolicy(pol, fm, mm);
+                try std.testing.expect(std.math.isFinite(pt.pop) and pt.pop >= 0.0);
+                try std.testing.expect(std.math.isFinite(pt.fpc_kcal) and std.math.isFinite(pt.co2_above_280_ppm));
+                if (t == 7) {
+                    try std.testing.expectEqual(@as(f64, 1.0), pt.fcaor);
+                    try std.testing.expectEqual(@as(f64, 0.0), pt.io_const_usd);
+                    try std.testing.expectEqual(@as(f64, 0.0), pt.so_const_usd);
+                    try std.testing.expectEqual(@as(f64, 0.0), pt.fossil_twh);
+                }
+            }
+        }
+    }
+}
+
+test "Tier 2 Empirical: Criterion 2A endogenous FinanceEngine coupling zero-leakage, shock response & 200-yr stability" {
+    const clean = try EmpiricalDataset.load(std.testing.allocator);
+    defer clean.deinit(std.testing.allocator);
+
+    // 1. Strict bit-identical zero-leakage proof (rows + WPP pyramids) with enable_finance = true across origins 1995..2023
+    const test_origins = [_]u16{ 1995, 2005, 2014, 2023 };
+    for (test_origins) |orig| {
+        const poisoned = try EmpiricalDataset.load(std.testing.allocator);
+        defer poisoned.deinit(std.testing.allocator);
+        poisonAfterOrigin(poisoned, orig);
+
+        var p_clean = PlanetaryAssimilatedState.assimilate(clean, .{
+            .origin_year = orig,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+        var p_pois = PlanetaryAssimilatedState.assimilate(poisoned, .{
+            .origin_year = orig,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+
+        for (0..15) |_| {
+            const a = p_clean.step();
+            const b = p_pois.step();
+            try std.testing.expectEqual(a.year, b.year);
+            try std.testing.expectEqual(a.pop, b.pop);
+            try std.testing.expectEqual(a.io_const_usd, b.io_const_usd);
+            try std.testing.expectEqual(a.so_const_usd, b.so_const_usd);
+            try std.testing.expectEqual(a.fpc_kcal, b.fpc_kcal);
+            try std.testing.expectEqual(a.co2_above_280_ppm, b.co2_above_280_ppm);
+            try std.testing.expectEqual(a.fossil_twh, b.fossil_twh);
+            try std.testing.expectEqual(a.unemployment_multiplier, b.unemployment_multiplier);
+            try std.testing.expectEqual(a.inflation, b.inflation);
+        }
+
+        // ConformalCalibrator with enable_finance = true is also bit-identical zero-leakage
+        const fc_clean = zw.assimilation.ConformalCalibrator.forecastWithBands(clean, .{
+            .origin_year = orig,
+            .horizon_len = 5,
+            .enable_finance = true,
+        });
+        const fc_pois = zw.assimilation.ConformalCalibrator.forecastWithBands(poisoned, .{
+            .origin_year = orig,
+            .horizon_len = 5,
+            .enable_finance = true,
+        });
+        for (0..5) |hi| {
+            for (0..zw.assimilation.CONFORMAL_NUM_CURVES) |ci| {
+                const curve: zw.assimilation.ConformalCurve = @enumFromInt(ci);
+                const bc = fc_clean.points[hi].bandFor(curve);
+                const bp = fc_pois.points[hi].bandFor(curve);
+                try std.testing.expectEqual(bc.p10, bp.p10);
+                try std.testing.expectEqual(bc.p50, bp.p50);
+                try std.testing.expectEqual(bc.p90, bp.p90);
+                try std.testing.expect(std.math.isFinite(bc.p10) and bc.p10 > 0.0 and bc.p10 < bc.p50 and bc.p50 < bc.p90);
+            }
+        }
+    }
+
+    // 1b. Early sparse origins (1960, 1962, 1970) with enable_finance = true yield finite non-degenerate conformal bands
+    for ([_]u16{ 1960, 1962, 1970 }) |orig| {
+        const fc = zw.assimilation.ConformalCalibrator.forecastWithBands(clean, .{
+            .origin_year = orig,
+            .horizon_len = 5,
+            .enable_finance = true,
+        });
+        for (0..5) |hi| {
+            for (0..zw.assimilation.CONFORMAL_NUM_CURVES) |ci| {
+                const b = fc.points[hi].bandFor(@enumFromInt(ci));
+                try std.testing.expect(std.math.isFinite(b.p10) and std.math.isFinite(b.p50) and std.math.isFinite(b.p90));
+                try std.testing.expect(b.p10 > 0.0 and b.p10 < b.p50 and b.p50 < b.p90);
+            }
+        }
+    }
+
+    // 2. Endogenous shock response: famine & resource exhaustion drive higher inflation and lower unemployment_multiplier
+    {
+        var p_calm = PlanetaryAssimilatedState.assimilate(clean, .{
+            .origin_year = 2023,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+        var p_famine = PlanetaryAssimilatedState.assimilate(clean, .{
+            .origin_year = 2023,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+        var p_exhaust = PlanetaryAssimilatedState.assimilate(clean, .{
+            .origin_year = 2023,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+        p_exhaust.rsc.state.remaining_resources = 0.0;
+        p_exhaust.rsc.state.fcaor = 0.85;
+
+        const pt_calm = p_calm.stepWithShocks(1.0, 1.0);
+        const pt_famine = p_famine.stepWithShocks(0.30, 1.0);
+        const pt_exhaust = p_exhaust.stepWithShocks(1.0, 1.0);
+
+        try std.testing.expect(pt_famine.inflation > pt_calm.inflation);
+        try std.testing.expect(pt_famine.unemployment_multiplier < pt_calm.unemployment_multiplier);
+        try std.testing.expect(pt_exhaust.inflation > pt_calm.inflation);
+        try std.testing.expect(pt_exhaust.unemployment_multiplier < pt_calm.unemployment_multiplier);
+    }
+
+    // 2b. Age-specific unemployment_vulnerability verification: youth (age 20, vul=1.5) lose strictly larger
+    //     fraction of industrial output during a recession than prime-age workers (age 40, vul=1.0).
+    {
+        var p_youth_off = PlanetaryAssimilatedState.assimilate(clean, .{ .origin_year = 2023, .enable_finance = false });
+        var p_youth_on = PlanetaryAssimilatedState.assimilate(clean, .{ .origin_year = 2023, .enable_finance = true });
+        var p_prime_off = PlanetaryAssimilatedState.assimilate(clean, .{ .origin_year = 2023, .enable_finance = false });
+        var p_prime_on = PlanetaryAssimilatedState.assimilate(clean, .{ .origin_year = 2023, .enable_finance = true });
+
+        var y_m = [_]f64{0.0} ** 104;
+        var y_f = [_]f64{0.0} ** 104;
+        y_m[20] = 2.0e9;
+        y_f[20] = 2.0e9;
+        var a_m = [_]f64{0.0} ** 104;
+        var a_f = [_]f64{0.0} ** 104;
+        a_m[40] = 2.0e9;
+        a_f[40] = 2.0e9;
+
+        p_youth_off.assim.dem.loadInitialData(y_m, y_f);
+        p_youth_on.assim.dem.loadInitialData(y_m, y_f);
+        p_prime_off.assim.dem.loadInitialData(a_m, a_f);
+        p_prime_on.assim.dem.loadInitialData(a_m, a_f);
+
+        // Place finance engine in recession state (output_gap = -0.30)
+        p_youth_on.fin.state.output_gap = -0.30;
+        p_prime_on.fin.state.output_gap = -0.30;
+
+        const y_off = p_youth_off.step();
+        const y_on = p_youth_on.step();
+        const a_off = p_prime_off.step();
+        const a_on = p_prime_on.step();
+
+        const youth_ratio = y_on.io_const_usd / y_off.io_const_usd;
+        const prime_ratio = a_on.io_const_usd / a_off.io_const_usd;
+        try std.testing.expect(y_on.unemployment_multiplier < 1.0);
+        try std.testing.expect(youth_ratio < prime_ratio - 0.05);
+    }
+
+    // 3. 200-year coupled stability under resource exhaustion & prolonged famine with enable_finance = true
+    {
+        var planet = PlanetaryAssimilatedState.assimilate(clean, .{
+            .origin_year = 2023,
+            .spinup_years = 20,
+            .enable_finance = true,
+        });
+        for (0..200) |t| {
+            if (t == 20) planet.rsc.state.remaining_resources = 0.0;
+            const fm: f64 = if (t >= 30 and t < 50) 0.35 else 1.0;
+            const pt = planet.stepWithShocks(fm, 1.0);
+            try std.testing.expect(std.math.isFinite(pt.pop) and pt.pop >= 0.0 and pt.pop < 16.0e9);
+            try std.testing.expect(std.math.isFinite(pt.io_const_usd) and pt.io_const_usd >= 0.0);
+            try std.testing.expect(std.math.isFinite(pt.so_const_usd) and pt.so_const_usd >= 0.0);
+            try std.testing.expect(std.math.isFinite(pt.fpc_kcal) and pt.fpc_kcal >= 0.0);
+            try std.testing.expect(std.math.isFinite(pt.co2_above_280_ppm) and pt.co2_above_280_ppm >= 0.0);
+            try std.testing.expect(std.math.isFinite(pt.unemployment_multiplier));
+            try std.testing.expect(std.math.isFinite(pt.inflation));
+            try std.testing.expect(pt.unemployment_multiplier >= 0.5 and pt.unemployment_multiplier <= 1.2);
+            try std.testing.expect(pt.inflation >= -0.2 and pt.inflation <= 50.0);
+            try std.testing.expect(planet.fin.state.output_gap >= -0.8 and planet.fin.state.output_gap <= 0.5);
+            try std.testing.expect(planet.fin.state.interest_rate >= 0.0);
+        }
+    }
+}

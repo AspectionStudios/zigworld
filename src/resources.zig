@@ -4,7 +4,7 @@ const std = @import("std");
 /// Plain Old Data (POD) struct: 16 bytes, natural alignment 8.
 pub const ResourceState = struct {
     remaining_resources: f64, // Initial: 1.0e12 (NRI)
-    fcaor: f64,               // Fraction of capital allocated to resources [0.05, 1.00]
+    fcaor: f64, // Fraction of capital allocated to resources [0.05, 1.00]
 };
 
 /// Hardware-aligned age-specific resource consumption profile (PROJECT.md § Interface Contracts).
@@ -17,10 +17,10 @@ pub const ResourceCurves = struct {
 /// POD struct: 40 bytes, natural alignment 8 (fits within a single 64-byte cache line).
 pub const ResourceOutput = struct {
     remaining_resources: f64, // Updated resource stock (>= 0.0)
-    nrfr: f64,                // Resource fraction remaining [0.0, 1.0]
-    fcaor: f64,               // Fraction of capital allocated to resources [0.05, 1.00]
+    nrfr: f64, // Resource fraction remaining [0.0, 1.0]
+    fcaor: f64, // Fraction of capital allocated to resources [0.05, 1.00]
     resource_usage_rate: f64, // Actual resource usage rate (NRUR >= 0.0)
-    pcrum: f64,               // Per-capita resource usage multiplier [0.0, 7.0]
+    pcrum: f64, // Per-capita resource usage multiplier [0.0, 7.0]
 };
 
 /// High-speed safe division preventing NaN, Inf, and division-by-zero.
@@ -40,8 +40,7 @@ pub inline fn safeDiv(numerator: f64, denominator: f64, fallback: f64) f64 {
 
 /// Sanitize floating-point inputs against NaN, Inf, and negative values.
 pub inline fn sanitizeNonNegative(val: f64) f64 {
-    if (std.math.isNan(val) or std.math.isInf(val)) return 0.0;
-    return @max(0.0, val);
+    return if (val > 0.0 and val < std.math.inf(f64)) val else 0.0;
 }
 
 /// The Non-Renewable Resources Engine (PROJECT.md § Interface Contracts)
@@ -49,7 +48,7 @@ pub const ResourceEngine = struct {
     state: ResourceState,
 
     pub const NRI: f64 = 1.0e12; // Non-Renewable Resources Initial (resource units)
-    pub const NRUF: f64 = 1.0;  // Non-Renewable Resource Usage Factor (baseline = 1.0)
+    pub const NRUF: f64 = 1.0; // Non-Renewable Resource Usage Factor (baseline = 1.0)
 
     // World3 Empirical Table for PCRUM(IOPC)
     // Knots: IOPC in [0, 200, 400, 600, 800, 1000, 1200, 1400, 1600]
@@ -142,11 +141,16 @@ pub const ResourceEngine = struct {
         females: *const [104]f64,
         curves: *const ResourceCurves,
     ) f64 {
-        var eff_pop: f64 = 0.0;
-        for (0..104) |i| {
-            eff_pop += (males[i] + females[i]) * curves.resource_usage_profile[i];
+        const V4 = @Vector(4, f64);
+        var v_eff: V4 = @splat(0.0);
+        var i: usize = 0;
+        while (i < 104) : (i += 4) {
+            const m: V4 = males[i..][0..4].*;
+            const f: V4 = females[i..][0..4].*;
+            const r: V4 = curves.resource_usage_profile[i..][0..4].*;
+            v_eff += (m + f) * r;
         }
-        return @max(0.0, eff_pop);
+        return @max(0.0, @reduce(.Add, v_eff));
     }
 };
 
@@ -426,9 +430,9 @@ test "ResourceCurves: zero allocation and memory layout verification" {
 
     // Verify curve profile values
     const curves = generateDefaultCurves();
-    try std.testing.expectEqual(@as(f64, 0.15), curves.resource_usage_profile[0]);  // Infant
+    try std.testing.expectEqual(@as(f64, 0.15), curves.resource_usage_profile[0]); // Infant
     try std.testing.expectEqual(@as(f64, 1.00), curves.resource_usage_profile[30]); // Adult
-    try std.testing.expect(curves.resource_usage_profile[80] < 1.00);               // Elderly
+    try std.testing.expect(curves.resource_usage_profile[80] < 1.00); // Elderly
     try std.testing.expect(curves.resource_usage_profile[80] >= 0.50);
 
     // Test vector dot-product

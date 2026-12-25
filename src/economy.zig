@@ -83,16 +83,16 @@ pub fn generateDefaultCurves() EconomyCurves {
         .labor_participation = [_]f64{0.0} ** 104,
         .energy_demand_profile = [_]f64{0.0} ** 104,
     };
-    
+
     for (0..104) |age| {
         const a: f64 = @floatFromInt(age);
-        
+
         // 1. Labor Participation Curve (Gaussian bell curve peaking at age 45)
         if (age >= 18 and age <= 75) {
             const z = (a - 45.0) / 12.0;
             curves.labor_participation[age] = std.math.exp(-0.5 * z * z);
         }
-        
+
         // 2. Energy Demand Profile (TWh per individual)
         if (age < 15) {
             curves.energy_demand_profile[age] = 0.5 * (a / 15.0);
@@ -102,12 +102,12 @@ pub fn generateDefaultCurves() EconomyCurves {
             const drop = (a - 80.0) / 24.0;
             curves.energy_demand_profile[age] = @max(0.5, 1.0 - (drop * 0.5));
         }
-        
+
         // Scale energy demand to hit the Tribunal's ~116,600 TWh when applied to 8 billion people
         // True multiplier based on the integral of the profile is ~17.473 TWh per 1M people
         curves.energy_demand_profile[age] *= (17.473 / 1_000_000.0);
     }
-    
+
     return curves;
 }
 
@@ -129,4 +129,27 @@ test "EconomyEngine: updateCapital reflects FIOAA diversion and ALIC/ALSC deprec
     for (0..100) |_| econ_zero.updateCapital(0.0, 0.10, 1.0);
     try std.testing.expect(econ_zero.state.industrial_capital >= 0.0 and econ_zero.state.industrial_capital < 1.0);
     try std.testing.expect(econ_zero.state.service_capital >= 0.0 and econ_zero.state.service_capital < 1.0);
+}
+
+test "EconomyEngine: Year-0 standalone calibration matches $31.50T IO and $64.40T SO within 2%" {
+    const calib = @import("calibration.zig").calib;
+    const curves = generateDefaultCurves();
+    var econ = EconomyEngine{
+        .state = .{
+            .industrial_capital = calib.industrial_capital,
+            .service_capital = calib.service_capital,
+        },
+    };
+    const out = econ.step(&calib.init_m, &calib.init_f, &curves);
+
+    const target_io: f64 = 31.50;
+    const target_so: f64 = 64.40;
+    const io_rel_err = @abs(out.industrial_output - target_io) / target_io;
+    const so_rel_err = @abs(out.services_output - target_so) / target_so;
+
+    try std.testing.expect(std.math.isFinite(out.industrial_output));
+    try std.testing.expect(std.math.isFinite(out.services_output));
+    try std.testing.expect(std.math.isFinite(out.energy_twh));
+    try std.testing.expect(io_rel_err < 0.02);
+    try std.testing.expect(so_rel_err < 0.02);
 }

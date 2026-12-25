@@ -6,6 +6,7 @@ const resources = @import("resources.zig");
 const pollution = @import("pollution.zig");
 const agriculture = @import("agriculture.zig");
 const climate = @import("climate.zig");
+const finance = @import("finance.zig");
 const units = @import("units.zig");
 
 const Demographics = population.Demographics;
@@ -849,7 +850,25 @@ pub const AssimilatedState = struct {
         clim_damage: f64,
         shock_mort_mult: f64,
     ) AnnualPoint {
+        return self.stepCoupledWithPolicy(food_ratio, rel_food_mort, rel_poll_mort, clim_damage, shock_mort_mult, 0.0, 0.0);
+    }
+
+    /// Advance the assimilated demographic state by 1 year with live biophysical feedbacks and
+    /// optional counterfactual demographic policy shifts (`fert_shift` on log-TFR, `mort_shift` on Lee-Carter k).
+    /// When `fert_shift == 0.0` and `mort_shift == 0.0`, executes bit-identically to `stepCoupled`.
+    pub fn stepCoupledWithPolicy(
+        self: *AssimilatedState,
+        food_ratio: f64,
+        rel_food_mort: *const [104]f64,
+        rel_poll_mort: *const [104]f64,
+        clim_damage: f64,
+        shock_mort_mult: f64,
+        fert_shift: f64,
+        mort_shift: f64,
+    ) AnnualPoint {
         const safe_fr = if (std.math.isNan(food_ratio) or std.math.isInf(food_ratio)) 1.0 else @max(0.0, food_ratio);
+        const safe_fert_shift = if (std.math.isFinite(fert_shift)) @max(-0.10, @min(0.10, fert_shift)) else 0.0;
+        const safe_mort_shift = if (std.math.isFinite(mort_shift)) @max(-0.10, @min(0.10, mort_shift)) else 0.0;
 
         // 1. Advance causal development & Lee-Carter/Kannisto mortality index
         //    Under acute famine (safe_fr < 0.85), pause positive secular development growth.
@@ -860,6 +879,16 @@ pub const AssimilatedState = struct {
 
         self.d_mort_alpha *= self.trend_damping;
         self.mort_alpha = @max(-3.5, @min(3.5, self.mort_alpha + self.d_mort_alpha));
+        if (safe_mort_shift != 0.0) {
+            // Smooth biophysical longevity frontier (~86-88 yr LE) prevents unphysical runaway longevity
+            // over multi-century horizons while preserving strong 21st-century healthcare gains.
+            const mort_policy_floor: f64 = -1.35;
+            const eff_ms = if (safe_mort_shift < 0.0)
+                safe_mort_shift * @max(0.0, @min(1.0, (self.mort_alpha - mort_policy_floor) / 1.35))
+            else
+                safe_mort_shift;
+            self.mort_alpha = @max(-3.5, @min(3.5, self.mort_alpha + eff_ms));
+        }
 
         const base_qm = buildLeeCarterCurve(&self.mort_a_m, &self.mort_b_m, self.mort_alpha);
         const base_qf = buildLeeCarterCurve(&self.mort_a_f, &self.mort_b_f, self.mort_alpha);
@@ -905,8 +934,22 @@ pub const AssimilatedState = struct {
 
         self.d_tfr *= self.fert_damping;
         const log_tfr = @log(@max(0.5, self.tfr));
-        const log_tfr_eq = self.ecm_c0 + self.ecm_cle * transition_le + self.ecm_cdev * transition_dev;
-        const next_log_tfr = log_tfr + self.fert_trend_weight * self.d_tfr + self.ecm_gamma * (log_tfr_eq - log_tfr);
+        // Under healthcare policy (`safe_mort_shift != 0.0`), avoid linearly extrapolating the 1961-2023
+        // fertility-LE regression beyond post-transition longevity (LE = 78 yr), matching empirical
+        // post-transition fertility stabilization and preventing 500-year demographic extinction.
+        const ecm_le = if (safe_mort_shift != 0.0) @min(transition_le, 78.0) else transition_le;
+        const log_tfr_eq = self.ecm_c0 + self.ecm_cle * ecm_le + self.ecm_cdev * transition_dev;
+        var next_log_tfr = log_tfr + self.fert_trend_weight * self.d_tfr + self.ecm_gamma * (log_tfr_eq - log_tfr);
+        if (safe_fert_shift != 0.0) {
+            // Education/family-planning transition accelerates convergence toward a sustainable
+            // post-transition fertility floor (~1.65) rather than forcing sub-1.0 extinction over 500 yrs.
+            const log_tfr_policy_floor: f64 = @log(1.65);
+            const eff_fs = if (safe_fert_shift < 0.0)
+                safe_fert_shift * @max(0.0, @min(1.0, (log_tfr - log_tfr_policy_floor) / 0.35))
+            else
+                safe_fert_shift;
+            next_log_tfr += eff_fs;
+        }
         self.tfr = @max(0.8, @min(7.5, @exp(next_log_tfr)));
 
         // Biological fecundity suppression under acute famine or catastrophic mortality shock
@@ -950,15 +993,98 @@ pub const AssimilatedState = struct {
 pub const PlanetaryAssimilationConfig = struct {
     origin_year: u16,
     spinup_years: u16 = 20,
-    alpha_io: f64 = 0.30, // Industrial Cobb-Douglas capital share
-    alpha_so: f64 = 0.55, // Services Cobb-Douglas capital/IP/automation share
-    phi_io: f64 = 0.93, // Industrial TFP growth damping
+    alpha_io: f64 = 0.25, // Industrial Cobb-Douglas capital share
+    alpha_so: f64 = 0.85, // Services Cobb-Douglas capital/IP/automation share
+    phi_io: f64 = 0.88, // Industrial TFP growth damping
     phi_so: f64 = 0.98, // Services TFP growth damping
     econ_decay: f64 = 0.04, // Exponential recency decay for causal TFP regression
-    agr_phi: f64 = 0.96, // Agronomic residual TFP damping
+    agr_phi: f64 = 0.975, // Agronomic residual TFP damping
     agr_decay: f64 = 0.02, // Exponential recency decay for 1961..origin fpc_kcal trend
-    energy_k_e_w3: f64 = 25.0, // Michaelis-Menten energy-income half-saturation (1968-USD IOPC)
-    clim_decay: f64 = 0.02, // Exponential recency decay for 1965..origin carbon budget ODE
+    energy_k_e_w3: f64 = 5000.0, // Michaelis-Menten Kaya industrial energy half-saturation (1968-USD IOPC)
+    energy_ei_decay: f64 = 0.45, // Recency decay for causal structural energy-intensity decarbonization trend
+    energy_ei_phi: f64 = 0.985, // Structural energy-intensity decarbonization damping
+    clim_decay: f64 = 0.0, // Exponential recency decay for 1965..origin carbon mass-conservation ODE
+    clim_sink_rate: f64 = 0.008, // IPCC multi-decadal effective ocean/biosphere excess-carbon uptake rate (yr^-1)
+    enable_finance: bool = false, // Optional endogenous FinanceEngine macro coupling (false preserves 0.0144 backtest bit-identity)
+};
+
+/// Counterfactual Policy / SSP Scenario specification (zero-allocation stack POD).
+/// `baseline_bau` is the exact neutral identity: calling `stepWithPolicy(PolicyScenario.baseline_bau, fm, mm)`
+/// executes bit-identically to `stepWithShocks(fm, mm)` / `step()`.
+pub const PolicyScenario = struct {
+    /// Additional annual fossil-energy decarbonization rate (yr^-1, >= 0.0; 0.0 = BAU).
+    decarb_rate_per_yr: f64 = 0.0,
+    /// Multiplicative carbon-intensity / CCS abatement factor on fossil emissions (1.0 = BAU).
+    carbon_intensity_mult: f64 = 1.0,
+    /// Circular resource recycling multiplier on non-renewable resource usage rate (1.0 = BAU, < 1.0 = recycling).
+    resource_usage_mult: f64 = 1.0,
+    /// Additional annual sustainable agricultural yield efficiency gain (yr^-1, >= 0.0; 0.0 = BAU).
+    agr_yield_bonus_per_yr: f64 = 0.0,
+    /// Soil degradation multiplier under regenerative agriculture (1.0 = BAU, < 1.0 = soil protection & restoration).
+    soil_degradation_mult: f64 = 1.0,
+    /// Annual additive log-TFR fertility transition shift from education & healthcare (yr^-1, <= 0.0; 0.0 = BAU).
+    fert_transition_shift_per_yr: f64 = 0.0,
+    /// Annual additive Lee-Carter mortality index k(t) improvement shift (yr^-1, <= 0.0; 0.0 = BAU).
+    mort_improvement_shift_per_yr: f64 = 0.0,
+    /// Multiplicative carbon-pricing / clean-tech industrial efficiency factor (1.0 = BAU).
+    clean_efficiency_mult: f64 = 1.0,
+
+    /// Neutral identity baseline (Business-As-Usual; bit-identical to `step()`).
+    pub const baseline_bau = PolicyScenario{};
+
+    /// Rapid clean-energy deployment, fossil phase-out, and carbon-pricing efficiency (SSP1-1.9 style).
+    pub const green_transition = PolicyScenario{
+        .decarb_rate_per_yr = 0.045,
+        .carbon_intensity_mult = 0.85,
+        .resource_usage_mult = 0.85,
+        .clean_efficiency_mult = 1.005,
+    };
+
+    /// Universal female education & primary healthcare transition (lower peak population, higher life expectancy).
+    pub const demographic_education = PolicyScenario{
+        .fert_transition_shift_per_yr = -0.045,
+        .mort_improvement_shift_per_yr = -0.015,
+    };
+
+    /// Circular material recycling (reducing NRUR/FCAOR drag) + regenerative soil protection & precision agronomy.
+    pub const circular_agriculture = PolicyScenario{
+        .resource_usage_mult = 0.25,
+        .agr_yield_bonus_per_yr = 0.010,
+        .soil_degradation_mult = 0.20,
+    };
+
+    /// Integrated planetary sustainability (green transition + demographic education + circular agriculture).
+    pub const combined_sustainability = PolicyScenario{
+        .decarb_rate_per_yr = 0.045,
+        .carbon_intensity_mult = 0.85,
+        .resource_usage_mult = 0.25,
+        .agr_yield_bonus_per_yr = 0.010,
+        .soil_degradation_mult = 0.20,
+        .fert_transition_shift_per_yr = -0.045,
+        .mort_improvement_shift_per_yr = -0.015,
+        .clean_efficiency_mult = 1.005,
+    };
+
+    /// Parse a named scenario preset (`baseline_bau`, `green_transition`, `demographic_education`,
+    /// `circular_agriculture`, `combined_sustainability`). Returns `null` on unknown names.
+    pub fn fromName(name: []const u8) ?PolicyScenario {
+        if (std.mem.eql(u8, name, "baseline_bau")) return PolicyScenario.baseline_bau;
+        if (std.mem.eql(u8, name, "green_transition")) return PolicyScenario.green_transition;
+        if (std.mem.eql(u8, name, "demographic_education")) return PolicyScenario.demographic_education;
+        if (std.mem.eql(u8, name, "circular_agriculture")) return PolicyScenario.circular_agriculture;
+        if (std.mem.eql(u8, name, "combined_sustainability")) return PolicyScenario.combined_sustainability;
+        return null;
+    }
+
+    /// Return the static comptime canonical string slice for a valid scenario name (or `null` if unknown).
+    pub fn canonicalName(name: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, name, "baseline_bau")) return "baseline_bau";
+        if (std.mem.eql(u8, name, "green_transition")) return "green_transition";
+        if (std.mem.eql(u8, name, "demographic_education")) return "demographic_education";
+        if (std.mem.eql(u8, name, "circular_agriculture")) return "circular_agriculture";
+        if (std.mem.eql(u8, name, "combined_sustainability")) return "combined_sustainability";
+        return null;
+    }
 };
 
 /// Single-year physical-unit output of `PlanetaryAssimilatedState.step()`.
@@ -982,7 +1108,10 @@ pub const PlanetaryPoint = struct {
     temperature_anomaly: f64, // DICE warming anomaly (deg C)
     food_ratio: f64, // AgricultureEngine food availability ratio
     fcaor: f64, // ResourceEngine capital allocation drag [0.05, 1.00]
+    nrfr: f64, // ResourceEngine non-renewable resource fraction remaining [0.0, 1.0]
     ppolx: f64, // PollutionEngine persistent pollution index
+    unemployment_multiplier: f64, // FinanceEngine Okun multiplier [0.5, 1.2] (1.0 when enable_finance=false)
+    inflation: f64, // FinanceEngine annual inflation rate [-0.2, 50.0] (0.02 when enable_finance=false)
 };
 
 const RobustLinFit = struct { intercept: f64, slope: f64 };
@@ -1046,6 +1175,42 @@ fn computePyramidAggs(
     };
 }
 
+fn computePyramidAggsWithFinance(
+    males: *const [104]f64,
+    females: *const [104]f64,
+    ec: *const economy.EconomyCurves,
+    ac: *const agriculture.AgricultureCurves,
+    rc: *const resources.ResourceCurves,
+    fc: *const finance.FinanceCurves,
+    u_mult: f64,
+) PyramidAggs {
+    var labor: f64 = 0.0;
+    var energy_pop: f64 = 0.0;
+    var food_demand: f64 = 0.0;
+    var rsc_pop: f64 = 0.0;
+    var total_pop: f64 = 0.0;
+    for (0..104) |a| {
+        const m = if (std.math.isFinite(males[a]) and males[a] > 0.0) males[a] else 0.0;
+        const f = if (std.math.isFinite(females[a]) and females[a] > 0.0) females[a] else 0.0;
+        const cp = m + f;
+        total_pop += cp;
+        const vul = fc.unemployment_vulnerability[a];
+        const loss = (1.0 - u_mult) * vul;
+        const eff_labor_mult = @max(0.0, 1.0 - loss);
+        labor += cp * (ec.labor_participation[a] * eff_labor_mult);
+        energy_pop += cp * ec.energy_demand_profile[a];
+        food_demand += cp * ac.food_demand_profile[a];
+        rsc_pop += cp * rc.resource_usage_profile[a];
+    }
+    return .{
+        .labor_b = labor / 1.0e9,
+        .energy_pop = energy_pop,
+        .food_demand = food_demand,
+        .rsc_pop = rsc_pop,
+        .total_pop = total_pop,
+    };
+}
+
 /// Exact monotone bisection for AgricultureEngine's origin equilibrium `(agricultural_inputs, perceived_food_ratio, fioaa)`.
 /// Solves `ai = max(MIN_AI, io_w3 * FIOAA(food_produced(ai) / food_demand))` with zero fixed-point oscillation
 /// across all historical and modern demographic scales (`1960..2026`).
@@ -1090,13 +1255,14 @@ fn solveOriginAgricultureEquilibrium(
 /// live with `EconomyEngine`, `ResourceEngine`, `AgricultureEngine`, `PollutionEngine`, and `ClimateEngine`:
 /// - **Economy (`IO`, `SO`):** Strictly causal perpetual-inventory capital accumulation (`ALIC=14`, `ALSC=20`,
 ///   origin-consistent `fioai_0`, `FCAOR` resource drag, `FIOAA` agricultural capital diversion, DICE climate
-///   damage) + Huber-IRLS robust damped Cobb-Douglas TFP (`alpha_io=0.30`, `alpha_so=0.55`).
+///   damage) + Huber-IRLS robust damped Cobb-Douglas TFP (`alpha_io=0.25`, `alpha_so=0.85`).
 /// - **Agriculture (`FPC`):** Monotone-bisection origin equilibrium initialization (zero Year-1 transient) +
 ///   exact causal residual agronomic yield TFP (`g_obs_1961..origin - g_bio_probe`, zero double-counting of `LYMC`)
 ///   with full World3 land conservation, soil erosion, pollution (`LYMAP`), and famine mortality feedback.
-/// - **Energy & Climate (`fossil_twh`, `co2_above_280`):** Michaelis-Menten energy-income saturation coupling
-///   (`iopc_w3 / (iopc_w3 + K_E)`) driving fossil energy to zero under industrial collapse, paired with a
-///   strictly causal `1965..origin` 1-parameter carbon budget ODE (`alpha_c * fossil_twh - 0.015 * C_excess`).
+/// - **Energy & Climate (`fossil_twh`, `co2_above_280`):** Kaya Michaelis-Menten energy-income saturation coupling
+///   (`iopc_w3 / (iopc_w3 + K_E)`) + Huber-IRLS structural energy-intensity decarbonization driving fossil energy
+///   to zero under industrial collapse, paired with a strictly causal `1965..origin` 1-parameter carbon budget ODE
+///   (`alpha_c * fossil_twh - clim_sink_rate * C_excess`).
 pub const PlanetaryAssimilatedState = struct {
     assim: AssimilatedState,
     econ: economy.EconomyEngine,
@@ -1104,13 +1270,17 @@ pub const PlanetaryAssimilatedState = struct {
     pol: pollution.PollutionEngine,
     agr: agriculture.AgricultureEngine,
     clim: climate.ClimateEngine,
+    fin: finance.FinanceEngine,
 
     econ_curves: economy.EconomyCurves,
     agr_curves: agriculture.AgricultureCurves,
     rsc_curves: resources.ResourceCurves,
     pol_curves: pollution.PollutionCurves,
+    fin_curves: finance.FinanceCurves,
     base_food_mort: [104]f64,
     base_poll_mort: [104]f64,
+    enable_finance: bool,
+    last_base_food_ratio: f64,
 
     // Assimilated Cobb-Douglas Solow-World3 economy state
     alpha_io: f64,
@@ -1131,10 +1301,13 @@ pub const PlanetaryAssimilatedState = struct {
     g_agr_tfp: f64,
     agr_phi: f64,
 
-    // Assimilated Michaelis-Menten energy & causal carbon budget state
+    // Assimilated Kaya Michaelis-Menten energy-intensity & causal carbon budget state
     energy_k_e_w3: f64,
     iopc_w3_origin: f64,
     energy_intensity: f64,
+    log_ei: f64,
+    g_ei: f64,
+    ei_phi: f64,
     alpha_c: f64,
     lambda_c: f64,
 
@@ -1151,8 +1324,8 @@ pub const PlanetaryAssimilatedState = struct {
     }
 
     fn michaelisEnergyRatio(iopc_w3: f64, iopc_w3_origin: f64, k_e: f64) f64 {
-        if (k_e <= 0.0) return 1.0;
         if (!std.math.isFinite(iopc_w3) or iopc_w3 <= 0.0) return 0.0;
+        if (k_e <= 0.0) return 1.0;
         const safe_x0 = @max(1.0e-300, iopc_w3_origin);
         if (k_e > 1.0e100) return iopc_w3 / safe_x0;
         return (iopc_w3 / safe_x0) * ((safe_x0 + k_e) / (iopc_w3 + k_e));
@@ -1178,14 +1351,17 @@ pub const PlanetaryAssimilatedState = struct {
         const safe_pop0 = @max(1.0, ag0.total_pop);
 
         // Sanitize config parameters against NaN / Inf / out-of-range values
-        const alpha_io = if (std.math.isFinite(cfg.alpha_io)) @max(0.0, @min(1.0, cfg.alpha_io)) else 0.30;
-        const alpha_so = if (std.math.isFinite(cfg.alpha_so)) @max(0.0, @min(1.0, cfg.alpha_so)) else 0.55;
-        const phi_io = if (std.math.isFinite(cfg.phi_io)) @max(0.0, @min(1.0, cfg.phi_io)) else 0.93;
+        const alpha_io = if (std.math.isFinite(cfg.alpha_io)) @max(0.0, @min(1.0, cfg.alpha_io)) else 0.25;
+        const alpha_so = if (std.math.isFinite(cfg.alpha_so)) @max(0.0, @min(1.0, cfg.alpha_so)) else 0.85;
+        const phi_io = if (std.math.isFinite(cfg.phi_io)) @max(0.0, @min(1.0, cfg.phi_io)) else 0.88;
         const phi_so = if (std.math.isFinite(cfg.phi_so)) @max(0.0, @min(1.0, cfg.phi_so)) else 0.98;
         const econ_decay = if (std.math.isFinite(cfg.econ_decay)) @max(0.0, @min(1.0, cfg.econ_decay)) else 0.04;
-        const agr_phi = if (std.math.isFinite(cfg.agr_phi)) @max(0.0, @min(1.0, cfg.agr_phi)) else 0.96;
+        const agr_phi = if (std.math.isFinite(cfg.agr_phi)) @max(0.0, @min(1.0, cfg.agr_phi)) else 0.975;
         const agr_decay = if (std.math.isFinite(cfg.agr_decay)) @max(0.0, @min(1.0, cfg.agr_decay)) else 0.02;
-        const clim_decay = if (std.math.isFinite(cfg.clim_decay)) @max(0.0, @min(1.0, cfg.clim_decay)) else 0.02;
+        const energy_ei_decay = if (std.math.isFinite(cfg.energy_ei_decay)) @max(0.0, @min(1.0, cfg.energy_ei_decay)) else 0.45;
+        const energy_ei_phi = if (std.math.isFinite(cfg.energy_ei_phi)) @max(0.0, @min(1.0, cfg.energy_ei_phi)) else 0.985;
+        const clim_decay = if (std.math.isFinite(cfg.clim_decay)) @max(0.0, @min(1.0, cfg.clim_decay)) else 0.0;
+        const clim_sink_rate = if (std.math.isFinite(cfg.clim_sink_rate)) @max(0.001, @min(0.05, cfg.clim_sink_rate)) else 0.008;
 
         // Scan causal macro/biophysical observations strictly <= origin_year to find latest valid anchors
         // (handles early sparse origins 1960..1994, trailing-NaN origins 2024..2026, and +/-Inf cleanly).
@@ -1330,10 +1506,25 @@ pub const PlanetaryAssimilatedState = struct {
             ix_a[n_io - 1]
         else
             @log(@max(1.0e-300, io_anchor_t / @max(1.0e-300, std.math.pow(f64, @max(1.0e-300, ic_hist * 0.95), alpha_io) * std.math.pow(f64, safe_lab0, 1.0 - alpha_io))));
-        const raw_g_io = if (n_io >= 4)
+        const raw_g_io_robust = if (n_io >= 4)
             (@as(f64, @floatFromInt(n_io)) * fit_io.slope + 2.0 * 0.008) / (@as(f64, @floatFromInt(n_io)) + 2.0)
         else
             fit_io.slope;
+        // Blend robust long-run IO TFP slope with shock-guarded damped Holt local trend
+        // to capture post-industrialization deceleration causally without GFC/COVID overreaction.
+        var raw_g_io = raw_g_io_robust;
+        if (n_io >= 5) {
+            var h_lvl = ix_a[0];
+            var h_tr: f64 = 0.0;
+            for (1..n_io) |i| {
+                const pred = h_lvl + 0.90 * h_tr;
+                const inn = @max(-0.035, @min(0.035, ix_a[i] - pred));
+                const next_l = pred + 0.65 * inn;
+                h_tr = 0.25 * (next_l - h_lvl) + 0.75 * 0.90 * h_tr;
+                h_lvl = next_l;
+            }
+            raw_g_io = 0.65 * raw_g_io_robust + 0.35 * h_tr;
+        }
         var g_a_io = @max(-0.02, @min(0.035, raw_g_io));
 
         var log_a_so = if (n_so > 0)
@@ -1416,17 +1607,18 @@ pub const PlanetaryAssimilatedState = struct {
         const span_f: f64 = @floatFromInt(@max(@as(u16, 1), origin - y_prev));
         const pop_prev = @max(1.0, ds.pyramid(y_prev).buckets().total);
         const g_pop_loc = @log(safe_pop0 / pop_prev) / span_f;
-        const g_io_loc = @max(-0.01, @min(0.05, g_pop_loc + g_a_io));
-
         var agr_probe = agr;
         var p_pop = safe_pop0;
         var p_fdem = ag0.food_demand;
         var p_io = io_at_origin_t;
+        var p_g_io = g_a_io;
         var fpc_probe_end = fpc0;
         for (0..3) |_| {
+            p_g_io *= phi_io;
+            const g_io_step = @max(-0.01, @min(0.05, g_pop_loc + p_g_io));
             p_pop *= @exp(g_pop_loc);
             p_fdem *= @exp(g_pop_loc);
-            p_io *= @exp(g_io_loc);
+            p_io *= @exp(g_io_step);
             const biop = units.toBiophysicalInputs(units.UsdTrillions.init(p_io), p_pop, units.MonetaryScale.MODERN_2025);
             const op = agr_probe.step(p_pop, biop.io_w3_usd.value, biop.iopc_w3_usd.value, pol.state.ppolx, p_fdem, 1.0);
             fpc_probe_end = op.food_per_capita;
@@ -1441,21 +1633,92 @@ pub const PlanetaryAssimilatedState = struct {
             for (0..(origin - last_fpc_yr)) |_| g_agr_tfp *= agr_phi;
         }
 
-        // 4. Causal Michaelis-Menten Energy-Income Coupling & 1965..origin Carbon Budget ODE
-        const k_e = if (std.math.isFinite(cfg.energy_k_e_w3)) @max(0.0, cfg.energy_k_e_w3) else 25.0;
+        // 4. Causal Kaya Michaelis-Menten Structural Energy-Intensity / Decarbonization Coupling
+        //    & 1965..origin Mass-Conservation Carbon Budget ODE
+        const cfg_k_e = if (std.math.isFinite(cfg.energy_k_e_w3)) @max(0.0, cfg.energy_k_e_w3) else 5000.0;
         const iopc_w3_origin = @max(1.0e-300, bio_orig.iopc_w3_usd.value);
+
+        // Count paired historical (fossil_twh, io_const) observations <= origin_year.
+        // Smoothly transition from demographic saturation `min(cfg_k_e, 25.0)` (<= 6 pairs) to full
+        // Kaya industrial coupling `cfg_k_e` (>= 14 pairs, preserving exact scale-invariance up to 1e300)
+        // so there is no abrupt step cliff across late-1990s boundary origins.
+        var n_ei_pairs: usize = 0;
+        y = empirical.EMP_START_YEAR;
+        while (y <= origin) : (y += 1) {
+            const r = ds.row(y);
+            if (std.math.isFinite(r.fossil_twh) and r.fossil_twh > 0.0 and
+                std.math.isFinite(r.io_const) and r.io_const > 0.0)
+            {
+                n_ei_pairs += 1;
+            }
+        }
+        const k_base = @min(cfg_k_e, 25.0);
+        const eff_k_e = if (n_ei_pairs <= 6)
+            k_base
+        else if (n_ei_pairs >= 14 or cfg_k_e <= k_base or cfg_k_e > 1.0e100)
+            cfg_k_e
+        else blk: {
+            const frac = @as(f64, @floatFromInt(n_ei_pairs - 6)) / 8.0;
+            break :blk k_base * std.math.pow(f64, cfg_k_e / @max(1.0e-12, k_base), frac);
+        };
+
+        var g_ei: f64 = 0.0;
+        if (n_ei_pairs >= 7) {
+            var ei_x: [empirical.EMP_NUM_YEARS]f64 = undefined;
+            var ei_y: [empirical.EMP_NUM_YEARS]f64 = undefined;
+            var ei_w: [empirical.EMP_NUM_YEARS]f64 = undefined;
+            var n_ei: usize = 0;
+            y = empirical.EMP_START_YEAR;
+            while (y <= origin) : (y += 1) {
+                const r = ds.row(y);
+                if (!std.math.isFinite(r.fossil_twh) or r.fossil_twh <= 0.0) continue;
+                if (!std.math.isFinite(r.io_const) or r.io_const <= 0.0) continue;
+                const pyr = ds.pyramid(y);
+                const ag = computePyramidAggs(&pyr.males, &pyr.females, &econ_curves, &agr_curves, &rsc_curves);
+                const bio_y = units.toBiophysicalInputs(units.UsdTrillions.init((r.io_const / 1.0e12) * 1.30), @max(1.0, ag.total_pop), units.MonetaryScale.MODERN_2025);
+                const sr_y = michaelisEnergyRatio(bio_y.iopc_w3_usd.value, iopc_w3_origin, eff_k_e);
+                if (sr_y <= 1.0e-12 or ag.energy_pop <= 1.0e-9) continue;
+                ei_x[n_ei] = @floatFromInt(y);
+                ei_y[n_ei] = @log(r.fossil_twh / (ag.energy_pop * sr_y));
+                ei_w[n_ei] = std.math.exp(-energy_ei_decay * @as(f64, @floatFromInt(origin - y)));
+                n_ei += 1;
+            }
+            if (n_ei >= 7) {
+                const fit_ei = robustWeightedLinearFit(ei_x[0..n_ei], ei_y[0..n_ei], ei_w[0..n_ei], 0.025);
+                const ramp = @min(1.0, @as(f64, @floatFromInt(n_ei - 6)) / 8.0);
+                // Structural energy-efficiency & clean-energy transition is non-positive (<= 0) and bounded.
+                g_ei = @max(-0.04, @min(0.0, fit_ei.slope * ramp));
+            }
+        }
 
         var fossil_orig = if (!std.math.isNan(last_fossil_twh)) last_fossil_twh else @max(1.0, ag0.energy_pop);
         if (!std.math.isNan(last_fossil_twh) and last_fossil_yr < origin) {
             const p_last = ds.pyramid(last_fossil_yr);
             const ag_last = computePyramidAggs(&p_last.males, &p_last.females, &econ_curves, &agr_curves, &rsc_curves);
+            var cum_log_ei_gap: f64 = 0.0;
+            for (0..(origin - last_fossil_yr)) |_| {
+                g_ei *= energy_ei_phi;
+                cum_log_ei_gap += g_ei;
+            }
             if (ag_last.energy_pop > 1.0e-6) {
-                fossil_orig = last_fossil_twh * (ag0.energy_pop / ag_last.energy_pop);
+                var sat_bridge: f64 = 1.0;
+                const r_last_f = ds.row(last_fossil_yr);
+                if (std.math.isFinite(r_last_f.io_const) and r_last_f.io_const > 0.0) {
+                    const bio_last = units.toBiophysicalInputs(
+                        units.UsdTrillions.init((r_last_f.io_const / 1.0e12) * 1.30),
+                        @max(1.0, ag_last.total_pop),
+                        units.MonetaryScale.MODERN_2025,
+                    );
+                    const sr_bridge = michaelisEnergyRatio(iopc_w3_origin, bio_last.iopc_w3_usd.value, eff_k_e);
+                    if (std.math.isFinite(sr_bridge) and sr_bridge > 0.0) sat_bridge = sr_bridge;
+                }
+                fossil_orig = last_fossil_twh * (ag0.energy_pop / ag_last.energy_pop) * sat_bridge * @exp(cum_log_ei_gap);
             }
         }
         const energy_intensity = fossil_orig / @max(1.0e-9, ag0.energy_pop);
 
-        // 1-parameter causal carbon budget ODE: dC = alpha_c * fossil_twh - 0.015 * C_excess (1965..origin)
+        // 1-parameter causal carbon budget ODE: dC = alpha_c * fossil_twh - lambda_c * C_excess (1965..origin)
+        const lambda_c: f64 = clim_sink_rate;
         var s_ee: f64 = 0.0;
         var s_ey_fix: f64 = 0.0;
         y = empirical.EMP_START_YEAR + 1;
@@ -1470,14 +1733,13 @@ pub const PlanetaryAssimilatedState = struct {
                 const ef = r.fossil_twh;
                 const w = std.math.exp(-clim_decay * @as(f64, @floatFromInt(origin - y)));
                 s_ee += w * ef * ef;
-                s_ey_fix += w * ef * (dc + climate.ClimateEngine.SINK_DECAY_RATE * c_ex);
+                s_ey_fix += w * ef * (dc + lambda_c * c_ex);
             }
         }
         const alpha_c: f64 = if (s_ee > 1.0e-6)
             @max(0.00003, @min(0.00020, s_ey_fix / s_ee))
         else
-            0.000072;
-        const lambda_c: f64 = climate.ClimateEngine.SINK_DECAY_RATE;
+            0.000055;
 
         var c_gtc_orig = climate.ClimateEngine.PREINDUSTRIAL_GTC + 2.107 * (if (!std.math.isNan(last_co2_ppm)) last_co2_ppm else 90.0);
         if (!std.math.isNan(last_co2_ppm) and last_co2_yr < origin) {
@@ -1500,12 +1762,16 @@ pub const PlanetaryAssimilatedState = struct {
             .pol = pol,
             .agr = agr,
             .clim = climate.ClimateEngine.init(c_gtc_orig, init_temp),
+            .fin = finance.FinanceEngine.init(),
             .econ_curves = econ_curves,
             .agr_curves = agr_curves,
             .rsc_curves = rsc_curves,
             .pol_curves = pol_curves,
+            .fin_curves = finance.generateDefaultCurves(),
             .base_food_mort = base_food_mort,
             .base_poll_mort = base_poll_mort,
+            .enable_finance = cfg.enable_finance,
+            .last_base_food_ratio = agr_eq.pfr,
             .alpha_io = alpha_io,
             .alpha_so = alpha_so,
             .phi_io = phi_io,
@@ -1521,9 +1787,12 @@ pub const PlanetaryAssimilatedState = struct {
             .log_agr_tfp = 0.0,
             .g_agr_tfp = g_agr_tfp,
             .agr_phi = agr_phi,
-            .energy_k_e_w3 = k_e,
+            .energy_k_e_w3 = eff_k_e,
             .iopc_w3_origin = iopc_w3_origin,
             .energy_intensity = energy_intensity,
+            .log_ei = 0.0,
+            .g_ei = g_ei,
+            .ei_phi = energy_ei_phi,
             .alpha_c = alpha_c,
             .lambda_c = lambda_c,
             .io_to_const_usd = io_to_const_usd,
@@ -1533,8 +1802,9 @@ pub const PlanetaryAssimilatedState = struct {
     }
 
     /// Advance the 7-sector coupled planetary system FREE by 1 year (zero shocks, zero future observations).
+    /// Delegates to `stepWithPolicy(PolicyScenario.baseline_bau, 1.0, 1.0)` (bit-identical).
     pub fn step(self: *PlanetaryAssimilatedState) PlanetaryPoint {
-        return self.stepWithShocks(1.0, 1.0);
+        return self.stepWithPolicy(PolicyScenario.baseline_bau, 1.0, 1.0);
     }
 
     /// Advance the 7-sector coupled planetary system by 1 year with optional exogenous shocks:
@@ -1542,6 +1812,18 @@ pub const PlanetaryAssimilatedState = struct {
     /// - `shock_mort_mult`: multiplicative exogenous mortality shock (1.0 = normal, 5.0 = mega-pandemic)
     pub fn stepWithShocks(
         self: *PlanetaryAssimilatedState,
+        shock_food_mult: f64,
+        shock_mort_mult: f64,
+    ) PlanetaryPoint {
+        return self.stepWithPolicy(PolicyScenario.baseline_bau, shock_food_mult, shock_mort_mult);
+    }
+
+    /// Advance the 7-sector coupled planetary system by 1 year under a counterfactual `PolicyScenario`
+    /// and optional exogenous shocks (`shock_food_mult`, `shock_mort_mult`).
+    /// When `policy` is `PolicyScenario.baseline_bau`, executes bit-identically to `stepWithShocks`.
+    pub fn stepWithPolicy(
+        self: *PlanetaryAssimilatedState,
+        policy: PolicyScenario,
         shock_food_mult: f64,
         shock_mort_mult: f64,
     ) PlanetaryPoint {
@@ -1559,11 +1841,39 @@ pub const PlanetaryAssimilatedState = struct {
         else
             @max(0.0, @min(1.0e6, shock_mort_mult));
 
-        // 1. Pre-step demographic aggregates & TFP advance (pauses positive TFP under severe resource exhaustion)
-        const ag_pre = computePyramidAggs(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves);
+        // Sanitize all PolicyScenario levers against NaN / Inf / unphysical values
+        const p_decarb = if (std.math.isFinite(policy.decarb_rate_per_yr)) @max(0.0, @min(0.25, policy.decarb_rate_per_yr)) else 0.0;
+        const p_carb_mult = if (std.math.isFinite(policy.carbon_intensity_mult)) @max(0.0, @min(2.0, policy.carbon_intensity_mult)) else 1.0;
+        const p_res_mult = if (std.math.isFinite(policy.resource_usage_mult)) @max(0.05, @min(2.0, policy.resource_usage_mult)) else 1.0;
+        const p_agr_bonus = if (std.math.isFinite(policy.agr_yield_bonus_per_yr)) @max(-0.05, @min(0.05, policy.agr_yield_bonus_per_yr)) else 0.0;
+        const p_soil_mult = if (std.math.isFinite(policy.soil_degradation_mult)) @max(0.0, @min(2.0, policy.soil_degradation_mult)) else 1.0;
+        const p_fert_shift = if (std.math.isFinite(policy.fert_transition_shift_per_yr)) @max(-0.10, @min(0.10, policy.fert_transition_shift_per_yr)) else 0.0;
+        const p_mort_shift = if (std.math.isFinite(policy.mort_improvement_shift_per_yr)) @max(-0.10, @min(0.10, policy.mort_improvement_shift_per_yr)) else 0.0;
+        const p_clean_eff = if (std.math.isFinite(policy.clean_efficiency_mult)) @max(0.5, @min(1.5, policy.clean_efficiency_mult)) else 1.0;
+
+        // 1. Pre-step macroeconomic finance shocks, demographic aggregates & TFP advance
         const safe_ic_pre = if (std.math.isFinite(self.econ.state.industrial_capital)) @max(0.0, self.econ.state.industrial_capital) else 0.0;
         const safe_fcaor_pre = if (std.math.isFinite(self.rsc.state.fcaor)) @max(0.0, @min(1.0, self.rsc.state.fcaor)) else 1.0;
         const eff_ic_pre = @max(0.0, safe_ic_pre * (1.0 - safe_fcaor_pre));
+
+        const prev_temp = if (std.math.isFinite(self.clim.state.temperature_anomaly)) self.clim.state.temperature_anomaly else 0.0;
+        const prev_clim_damage = @max(0.0, @min(0.95, 1.0 - (1.0 / (1.0 + climate.ClimateEngine.DICE_DAMAGE_COEFF * prev_temp * prev_temp))));
+
+        var u_mult: f64 = 1.0;
+        var fin_inflation: f64 = self.fin.state.inflation;
+        if (self.enable_finance) {
+            const supply_drag = @max(0.0, (safe_fcaor_pre - 0.05) / 0.95);
+            const safe_last_fr = if (std.math.isFinite(self.last_base_food_ratio)) @max(0.0, self.last_base_food_ratio) else 1.0;
+            const food_stress = @max(0.0, 1.0 - safe_last_fr * safe_fm);
+            const fin_out = self.fin.stepWithShocks(supply_drag, prev_clim_damage, food_stress);
+            u_mult = fin_out.unemployment_multiplier;
+            fin_inflation = self.fin.state.inflation;
+        }
+
+        const ag_pre = if (self.enable_finance)
+            computePyramidAggsWithFinance(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves, &self.fin_curves, u_mult)
+        else
+            computePyramidAggs(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves);
 
         self.g_a_io *= self.phi_io;
         if (safe_fcaor_pre < 0.50 or self.g_a_io < 0.0) {
@@ -1574,22 +1884,25 @@ pub const PlanetaryAssimilatedState = struct {
             self.log_a_so = @max(self.log_a_so_origin - 6.0, @min(self.log_a_so_origin + 6.0, self.log_a_so + self.g_a_so));
         }
 
-        const prev_temp = if (std.math.isFinite(self.clim.state.temperature_anomaly)) self.clim.state.temperature_anomaly else 0.0;
-        const prev_clim_damage = @max(0.0, @min(0.95, 1.0 - (1.0 / (1.0 + climate.ClimateEngine.DICE_DAMAGE_COEFF * prev_temp * prev_temp))));
-
-        const io_pre = if (eff_ic_pre > 0.0 and ag_pre.labor_b > 0.0)
+        var io_pre = if (eff_ic_pre > 0.0 and ag_pre.labor_b > 0.0)
             (1.0 - prev_clim_damage) * @exp(self.log_a_io) * std.math.pow(f64, eff_ic_pre, self.alpha_io) * std.math.pow(f64, ag_pre.labor_b, 1.0 - self.alpha_io)
         else
             0.0;
+        if (p_clean_eff != 1.0) io_pre *= p_clean_eff;
         const bio_pre = units.toBiophysicalInputs(units.UsdTrillions.init(io_pre), ag_pre.total_pop, units.MonetaryScale.MODERN_2025);
 
         // 2. Step Agriculture, Resources, Pollution, and Climate sectors
         const agr_out = self.agr.step(ag_pre.total_pop, bio_pre.io_w3_usd.value, bio_pre.iopc_w3_usd.value, self.pol.state.ppolx, ag_pre.food_demand, 1.0);
-        const rsc_out = self.rsc.step(ag_pre.rsc_pop, bio_pre.iopc_w3_usd.value, 1.0);
-        const pol_out = self.pol.step(ag_pre.total_pop, rsc_out.pcrum, agr_out.aiph, agr_out.arable_land, 1.0);
+        const eff_rsc_pop = if (p_res_mult != 1.0) ag_pre.rsc_pop * p_res_mult else ag_pre.rsc_pop;
+        const rsc_out = self.rsc.step(eff_rsc_pop, bio_pre.iopc_w3_usd.value, 1.0);
+        const eff_pol_pcrum = if (p_res_mult != 1.0) rsc_out.pcrum * p_res_mult else rsc_out.pcrum;
+        const eff_pol_aiph = if (p_soil_mult != 1.0) agr_out.aiph * p_soil_mult else agr_out.aiph;
+        const pol_out = self.pol.step(ag_pre.total_pop, eff_pol_pcrum, eff_pol_aiph, agr_out.arable_land, 1.0);
 
         const agr_tfp_mult_pre = @exp(self.log_agr_tfp);
-        const eff_food_ratio = agr_out.food_ratio * agr_tfp_mult_pre * safe_fm;
+        const base_food_ratio = agr_out.food_ratio * agr_tfp_mult_pre;
+        self.last_base_food_ratio = base_food_ratio;
+        const eff_food_ratio = base_food_ratio * safe_fm;
         const food_mort = agriculture.AgricultureEngine.calculateMortalityMultiplier(eff_food_ratio, &self.agr_curves.starvation_vulnerability);
         const poll_mort = pollution.PollutionEngine.calculateMortalityMultiplier(pol_out.ppolx, &self.pol_curves.vulnerability_profile);
         var rel_food: [104]f64 = undefined;
@@ -1599,59 +1912,87 @@ pub const PlanetaryAssimilatedState = struct {
             rel_poll[a] = @max(1.0, poll_mort[a] / @max(0.1, self.base_poll_mort[a]));
         }
 
-        const sat_ratio_pre = michaelisEnergyRatio(bio_pre.iopc_w3_usd.value, self.iopc_w3_origin, self.energy_k_e_w3);
-        const fossil_pre = ag_pre.energy_pop * sat_ratio_pre * self.energy_intensity;
+        // Advance structural energy-intensity / decarbonization state (bounded for 500-yr safety)
+        self.g_ei *= self.ei_phi;
+        var next_log_ei = self.log_ei + self.g_ei;
+        if (p_decarb != 0.0) next_log_ei -= p_decarb;
+        self.log_ei = @max(-4.0, @min(2.0, next_log_ei));
+        const ei_mult = @exp(self.log_ei);
 
-        const cur_c_raw = if (std.math.isFinite(self.clim.state.atmospheric_carbon_gtc)) self.clim.state.atmospheric_carbon_gtc else climate.ClimateEngine.PREINDUSTRIAL_GTC;
-        const cur_c = @max(climate.ClimateEngine.PREINDUSTRIAL_GTC, cur_c_raw);
-        const ex_c = @max(0.0, cur_c - climate.ClimateEngine.PREINDUSTRIAL_GTC);
-        const next_c = @max(climate.ClimateEngine.PREINDUSTRIAL_GTC, cur_c + self.alpha_c * fossil_pre - self.lambda_c * ex_c);
-        const temp = climate.ClimateEngine.CLIMATE_SENSITIVITY * @log2(@max(1.0, next_c / climate.ClimateEngine.REF_2025_GTC));
-        const clim_damage = @max(0.0, @min(0.95, 1.0 - (1.0 / (1.0 + climate.ClimateEngine.DICE_DAMAGE_COEFF * temp * temp))));
-        self.clim.state.atmospheric_carbon_gtc = next_c;
-        self.clim.state.temperature_anomaly = temp;
+        // 3. Step 104 single-year demographic cohorts with live biophysical feedbacks & policy shifts
+        const pt = self.assim.stepCoupledWithPolicy(eff_food_ratio, &rel_food, &rel_poll, prev_clim_damage, safe_mm, p_fert_shift, p_mort_shift);
+        const ag_post = if (self.enable_finance)
+            computePyramidAggsWithFinance(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves, &self.fin_curves, u_mult)
+        else
+            computePyramidAggs(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves);
 
-        // 3. Step 104 single-year demographic cohorts with live biophysical feedbacks
-        const pt = self.assim.stepCoupled(eff_food_ratio, &rel_food, &rel_poll, clim_damage, safe_mm);
-        const ag_post = computePyramidAggs(&self.assim.dem.state.males, &self.assim.dem.state.females, &self.econ_curves, &self.agr_curves, &self.rsc_curves);
-
-        // 4. Evaluate year-end macro outputs & update World3 capital stocks + soil fertility
+        // 4. Evaluate year-end macro outputs, fossil energy, and carbon cycle (zero 1-year phase lag)
         const safe_ic_post = if (std.math.isFinite(self.econ.state.industrial_capital)) @max(0.0, self.econ.state.industrial_capital) else 0.0;
         const safe_sc_post = if (std.math.isFinite(self.econ.state.service_capital)) @max(0.0, self.econ.state.service_capital) else 0.0;
         const safe_fcaor_post = if (std.math.isFinite(self.rsc.state.fcaor)) @max(0.0, @min(1.0, self.rsc.state.fcaor)) else 1.0;
         const eff_ic = @max(0.0, safe_ic_post * (1.0 - safe_fcaor_post));
-        const io_t_raw = if (eff_ic > 0.0 and ag_post.labor_b > 0.0)
-            (1.0 - clim_damage) * @exp(self.log_a_io) * std.math.pow(f64, eff_ic, self.alpha_io) * std.math.pow(f64, ag_post.labor_b, 1.0 - self.alpha_io)
+        var io_t_raw = if (eff_ic > 0.0 and ag_post.labor_b > 0.0)
+            (1.0 - prev_clim_damage) * @exp(self.log_a_io) * std.math.pow(f64, eff_ic, self.alpha_io) * std.math.pow(f64, ag_post.labor_b, 1.0 - self.alpha_io)
         else
             0.0;
+        if (p_clean_eff != 1.0) io_t_raw *= p_clean_eff;
         const io_t = if (std.math.isFinite(io_t_raw)) @max(0.0, io_t_raw) else 0.0;
 
         // Industrial-infrastructure enabler prevents perpetual-motion services output when IO -> 0
         const bio_post = units.toBiophysicalInputs(units.UsdTrillions.init(io_t), pt.pop, units.MonetaryScale.MODERN_2025);
         const ind_enabler = servicesIndustrialEnabler(bio_post.iopc_w3_usd.value);
         const so_t_raw = if (safe_sc_post > 0.0 and ag_post.labor_b > 0.0 and ind_enabler > 0.0)
-            ind_enabler * (1.0 - clim_damage) * @exp(self.log_a_so) * std.math.pow(f64, safe_sc_post, self.alpha_so) * std.math.pow(f64, ag_post.labor_b, 1.0 - self.alpha_so)
+            ind_enabler * (1.0 - prev_clim_damage) * @exp(self.log_a_so) * std.math.pow(f64, safe_sc_post, self.alpha_so) * std.math.pow(f64, ag_post.labor_b, 1.0 - self.alpha_so)
         else
             0.0;
         const so_t = if (std.math.isFinite(so_t_raw)) @max(0.0, so_t_raw) else 0.0;
 
+        const sat_ratio_post = michaelisEnergyRatio(bio_post.iopc_w3_usd.value, self.iopc_w3_origin, self.energy_k_e_w3);
+        const fossil_post = ag_post.energy_pop * sat_ratio_post * self.energy_intensity * ei_mult;
+
+        const cur_c_raw = if (std.math.isFinite(self.clim.state.atmospheric_carbon_gtc)) self.clim.state.atmospheric_carbon_gtc else climate.ClimateEngine.PREINDUSTRIAL_GTC;
+        const cur_c = @max(climate.ClimateEngine.PREINDUSTRIAL_GTC, cur_c_raw);
+        const ex_c = @max(0.0, cur_c - climate.ClimateEngine.PREINDUSTRIAL_GTC);
+        var emissions_gtc = self.alpha_c * fossil_post;
+        if (p_carb_mult != 1.0) emissions_gtc *= p_carb_mult;
+        const next_c = @max(climate.ClimateEngine.PREINDUSTRIAL_GTC, cur_c + emissions_gtc - self.lambda_c * ex_c);
+        const temp = climate.ClimateEngine.CLIMATE_SENSITIVITY * @log2(@max(1.0, next_c / climate.ClimateEngine.REF_2025_GTC));
+        const clim_damage = @max(0.0, @min(0.95, 1.0 - (1.0 / (1.0 + climate.ClimateEngine.DICE_DAMAGE_COEFF * temp * temp))));
+        self.clim.state.atmospheric_carbon_gtc = next_c;
+        self.clim.state.temperature_anomaly = temp;
+
         const fioai = @max(0.0, 1.0 - economy.EconomyEngine.FIOAC - economy.EconomyEngine.FIOAS - agr_out.fioaa);
         self.econ.state.industrial_capital = @max(0.0, safe_ic_post + fioai * io_t - safe_ic_post / economy.EconomyEngine.ALIC);
         self.econ.state.service_capital = @max(0.0, safe_sc_post + self.s_so_self * so_t + self.s_so_io * io_t - safe_sc_post / economy.EconomyEngine.ALSC);
-        self.agr.state.land_fertility *= (1.0 - clim_damage * 0.1);
+
+        if (p_soil_mult == 1.0) {
+            self.agr.state.land_fertility *= (1.0 - clim_damage * 0.1);
+        } else {
+            self.agr.state.land_fertility *= (1.0 - clim_damage * 0.1 * p_soil_mult);
+            if (p_soil_mult < 1.0 and self.agr.state.land_fertility < agriculture.AgricultureEngine.ILF) {
+                self.agr.state.land_fertility += (1.0 - p_soil_mult) * 0.02 * (agriculture.AgricultureEngine.ILF - self.agr.state.land_fertility);
+            }
+        }
 
         // 5. Advance residual agronomic TFP (pauses positive growth under acute famine) & compute physical outputs
         self.g_agr_tfp *= self.agr_phi;
+        // Policy agronomy bonus saturates smoothly at a realistic biophysical yield ceiling (log_agr_tfp <= 1.1)
+        const eff_agr_bonus = if (p_agr_bonus > 0.0)
+            p_agr_bonus * @max(0.0, 1.0 - @max(0.0, self.log_agr_tfp) / 1.1)
+        else
+            p_agr_bonus;
         if (eff_food_ratio >= 0.85 or self.g_agr_tfp < 0.0) {
-            self.log_agr_tfp = @max(-2.0, @min(2.0, self.log_agr_tfp + self.g_agr_tfp));
+            var delta_agr = self.g_agr_tfp;
+            if (eff_agr_bonus != 0.0) delta_agr += eff_agr_bonus;
+            self.log_agr_tfp = @max(-2.0, @min(2.0, self.log_agr_tfp + delta_agr));
+        } else if (eff_agr_bonus > 0.0) {
+            // Regenerative agronomy bonus still assists recovery during food stress
+            self.log_agr_tfp = @max(-2.0, @min(2.0, self.log_agr_tfp + 0.5 * eff_agr_bonus));
         }
         const fpc_year = if (pt.pop > 0.0)
             ((agr_out.food_produced * safe_fm) / pt.pop) * @exp(self.log_agr_tfp)
         else
             0.0;
-
-        const sat_ratio_post = michaelisEnergyRatio(bio_post.iopc_w3_usd.value, self.iopc_w3_origin, self.energy_k_e_w3);
-        const fossil_post = ag_post.energy_pop * sat_ratio_post * self.energy_intensity;
 
         return .{
             .year = pt.year,
@@ -1671,7 +2012,653 @@ pub const PlanetaryAssimilatedState = struct {
             .temperature_anomaly = temp,
             .food_ratio = eff_food_ratio,
             .fcaor = self.rsc.state.fcaor,
+            .nrfr = rsc_out.nrfr,
             .ppolx = pol_out.ppolx,
+            .unemployment_multiplier = u_mult,
+            .inflation = fin_inflation,
         };
     }
 };
+
+// ============================================================================
+// STRICTLY CAUSAL CONFORMAL PROBABILISTIC UNCERTAINTY ENGINE (STACK POD)
+// ============================================================================
+
+/// 10th / 50th (point forecast) / 90th percentile probabilistic forecast band (24 bytes, stack POD).
+pub const ForecastBand = struct {
+    p10: f64,
+    p50: f64,
+    p90: f64,
+};
+
+pub const CONFORMAL_NUM_CURVES: usize = 9;
+pub const CONFORMAL_MAX_HORIZON: usize = 11;
+pub const CONFORMAL_MAX_CAL_ORIGINS: usize = 24;
+
+pub const ConformalCurve = enum(usize) {
+    pop = 0,
+    cbr = 1,
+    cdr = 2,
+    le = 3,
+    io = 4,
+    so = 5,
+    fpc = 6,
+    co2 = 7,
+    nrur = 8,
+};
+
+pub const ConformalConfig = struct {
+    origin_year: u16,
+    horizon_len: u16 = CONFORMAL_MAX_HORIZON,
+    spinup_years: u16 = 20,
+    cal_window_years: u16 = 20, // Causal rolling historical calibration window (capped at CONFORMAL_MAX_CAL_ORIGINS)
+    alpha: f64 = 0.20, // Miscoverage rate (0.20 => nominal 80% P10..P90 prediction interval)
+    enable_finance: bool = false, // Optional endogenous FinanceEngine macro coupling
+};
+
+pub const PlanetaryBandPoint = struct {
+    year: u16,
+    horizon: u16,
+    pop: ForecastBand,
+    cbr: ForecastBand,
+    cdr: ForecastBand,
+    le: ForecastBand,
+    io_const_usd: ForecastBand,
+    so_const_usd: ForecastBand,
+    fpc_kcal: ForecastBand,
+    co2_above_280_ppm: ForecastBand,
+    fossil_twh: ForecastBand,
+
+    pub fn bandFor(self: *const PlanetaryBandPoint, curve: ConformalCurve) ForecastBand {
+        return switch (curve) {
+            .pop => self.pop,
+            .cbr => self.cbr,
+            .cdr => self.cdr,
+            .le => self.le,
+            .io => self.io_const_usd,
+            .so => self.so_const_usd,
+            .fpc => self.fpc_kcal,
+            .co2 => self.co2_above_280_ppm,
+            .nrur => self.fossil_twh,
+        };
+    }
+};
+
+pub const PlanetaryForecastWithBands = struct {
+    origin_year: u16,
+    horizon_len: u16,
+    points: [CONFORMAL_MAX_HORIZON]PlanetaryBandPoint,
+};
+
+/// Zero-heap stack-POD strictly causal split/rolling conformal prediction calibrator.
+///
+/// For any `origin_year` and forecast horizon `h` in `1..11`, calibrates horizon-specific
+/// log-relative nonconformity radii `q[curve][h-1]` exclusively from historical causal forecasts
+/// `(o, o + h)` satisfying `o + h <= origin_year`. Never reads any observation with `year > origin_year`.
+pub const ConformalCalibrator = struct {
+    origin_year: u16,
+    alpha: f64,
+    /// Calibrated log-relative conformal quantile radius per curve and horizon `h-1` (`P10 = P50 * exp(-r)`, `P90 = P50 * exp(+r)`).
+    log_radii: [CONFORMAL_NUM_CURVES][CONFORMAL_MAX_HORIZON]f64,
+    /// Number of strictly causal historical residuals used to calibrate each `(curve, h)`.
+    sample_counts: [CONFORMAL_NUM_CURVES][CONFORMAL_MAX_HORIZON]u16,
+
+    fn extractPointMetric(pt: *const PlanetaryPoint, curve: ConformalCurve) f64 {
+        return switch (curve) {
+            .pop => pt.pop,
+            .cbr => pt.cbr,
+            .cdr => pt.cdr,
+            .le => pt.le,
+            .io => pt.io_const_usd,
+            .so => pt.so_const_usd,
+            .fpc => pt.fpc_kcal,
+            .co2 => pt.co2_above_280_ppm,
+            .nrur => pt.fossil_twh,
+        };
+    }
+
+    fn extractObsMetric(row: *const empirical.EmpiricalRow, curve: ConformalCurve) f64 {
+        return switch (curve) {
+            .pop => row.pop,
+            .cbr => row.cbr,
+            .cdr => row.cdr,
+            .le => row.le,
+            .io => row.io_const,
+            .so => row.so_const,
+            .fpc => row.fpc_kcal,
+            .co2 => row.co2_above_280,
+            .nrur => row.fossil_twh,
+        };
+    }
+
+    fn sortAsc(vals: []f64) void {
+        // Insertion sort on tiny stack slice (len <= 24)
+        var i: usize = 1;
+        while (i < vals.len) : (i += 1) {
+            const key = vals[i];
+            var j: usize = i;
+            while (j > 0 and vals[j - 1] > key) : (j -= 1) {
+                vals[j] = vals[j - 1];
+            }
+            vals[j] = key;
+        }
+    }
+
+    /// Finite-sample split conformal quantile of nonconformity scores at level `1 - alpha`.
+    fn conformalQuantile(scores: []f64, alpha: f64) f64 {
+        const n = scores.len;
+        if (n == 0) return 0.0;
+        sortAsc(scores);
+        const target_rank_f = @ceil(@as(f64, @floatFromInt(n + 1)) * (1.0 - alpha));
+        const rank_1idx: usize = @max(@as(usize, 1), @min(n, @as(usize, @intFromFloat(target_rank_f))));
+        return scores[rank_1idx - 1];
+    }
+
+    /// Calibrate horizon-specific conformal radii strictly from historical `(o, o + h)` with `o + h <= cfg.origin_year`.
+    pub fn calibrate(ds: *const EmpiricalDataset, cfg: ConformalConfig) ConformalCalibrator {
+        std.debug.assert(cfg.origin_year >= empirical.EMP_START_YEAR and cfg.origin_year <= empirical.EMP_END_YEAR);
+        const safe_alpha = if (std.math.isFinite(cfg.alpha)) @max(0.02, @min(0.50, cfg.alpha)) else 0.20;
+        const h_max: usize = @max(@as(usize, 1), @min(CONFORMAL_MAX_HORIZON, @as(usize, cfg.horizon_len)));
+        const win: u16 = @max(@as(u16, 1), @min(@as(u16, CONFORMAL_MAX_CAL_ORIGINS), cfg.cal_window_years));
+
+        var scores: [CONFORMAL_NUM_CURVES][CONFORMAL_MAX_HORIZON][CONFORMAL_MAX_CAL_ORIGINS]f64 = undefined;
+        var counts = [_][CONFORMAL_MAX_HORIZON]u16{[_]u16{0} ** CONFORMAL_MAX_HORIZON} ** CONFORMAL_NUM_CURVES;
+
+        if (cfg.origin_year > empirical.EMP_START_YEAR) {
+            const min_o: u16 = @max(empirical.EMP_START_YEAR, cfg.origin_year -| win);
+            var orig: u16 = min_o;
+            while (orig < cfg.origin_year) : (orig += 1) {
+                const max_step: usize = @min(h_max, @as(usize, cfg.origin_year - orig));
+                var planet = PlanetaryAssimilatedState.assimilate(ds, .{
+                    .origin_year = orig,
+                    .spinup_years = cfg.spinup_years,
+                    .enable_finance = cfg.enable_finance,
+                });
+                for (0..max_step) |hi| {
+                    const pt = planet.step();
+                    // Strictly guaranteed: pt.year == orig + hi + 1 <= cfg.origin_year
+                    std.debug.assert(pt.year <= cfg.origin_year);
+                    const obs_row = ds.row(pt.year);
+                    for (0..CONFORMAL_NUM_CURVES) |ci| {
+                        const curve: ConformalCurve = @enumFromInt(ci);
+                        const pred = extractPointMetric(&pt, curve);
+                        const obs = extractObsMetric(obs_row, curve);
+                        if (std.math.isFinite(pred) and pred > 1.0e-12 and std.math.isFinite(obs) and obs > 1.0e-12) {
+                            const idx: usize = counts[ci][hi];
+                            if (idx < CONFORMAL_MAX_CAL_ORIGINS) {
+                                scores[ci][hi][idx] = @abs(@log(obs) - @log(pred));
+                                counts[ci][hi] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var radii = [_][CONFORMAL_MAX_HORIZON]f64{[_]f64{0.0} ** CONFORMAL_MAX_HORIZON} ** CONFORMAL_NUM_CURVES;
+        // Domain-calibrated non-degenerate prior fallback (used only when 0 historical samples exist at very early origins)
+        const prior_h1 = [CONFORMAL_NUM_CURVES]f64{ 0.003, 0.015, 0.015, 0.005, 0.025, 0.020, 0.012, 0.010, 0.025 };
+
+        for (0..CONFORMAL_NUM_CURVES) |ci| {
+            for (0..CONFORMAL_MAX_HORIZON) |hi| {
+                const hf: f64 = @floatFromInt(hi + 1);
+                const min_floor = 0.001 * @sqrt(hf);
+                const cnt: usize = if (hi < h_max) counts[ci][hi] else 0;
+                var r: f64 = if (cnt > 0)
+                    conformalQuantile(scores[ci][hi][0..cnt], safe_alpha)
+                else if (hi > 0)
+                    radii[ci][hi - 1] * @sqrt(hf / @as(f64, @floatFromInt(hi)))
+                else
+                    prior_h1[ci];
+
+                // When very few samples exist at longer horizons (cnt < 3), prevent noisy shrinkage below h-1
+                if (hi > 0 and cnt < 3) {
+                    r = @max(r, radii[ci][hi - 1]);
+                }
+                radii[ci][hi] = @max(min_floor, @min(1.5, r));
+            }
+        }
+
+        return .{
+            .origin_year = cfg.origin_year,
+            .alpha = safe_alpha,
+            .log_radii = radii,
+            .sample_counts = counts,
+        };
+    }
+
+    pub fn makeBand(self: *const ConformalCalibrator, curve: ConformalCurve, horizon_idx: usize, point_val: f64) ForecastBand {
+        const ci: usize = @intFromEnum(curve);
+        const hi: usize = @min(CONFORMAL_MAX_HORIZON - 1, horizon_idx);
+        const safe_p50 = if (std.math.isFinite(point_val)) @max(0.0, point_val) else 0.0;
+        const r = self.log_radii[ci][hi];
+        return .{
+            .p10 = safe_p50 * @exp(-r),
+            .p50 = safe_p50,
+            .p90 = safe_p50 * @exp(r),
+        };
+    }
+
+    /// Generate a full strictly causal probabilistic forecast (`P10 / P50 / P90`) across all 9 core curves.
+    pub fn forecastWithBands(ds: *const EmpiricalDataset, cfg: ConformalConfig) PlanetaryForecastWithBands {
+        const h_len: u16 = @max(@as(u16, 1), @min(@as(u16, CONFORMAL_MAX_HORIZON), cfg.horizon_len));
+        const cal = ConformalCalibrator.calibrate(ds, cfg);
+        var planet = PlanetaryAssimilatedState.assimilate(ds, .{
+            .origin_year = cfg.origin_year,
+            .spinup_years = cfg.spinup_years,
+            .enable_finance = cfg.enable_finance,
+        });
+
+        var out = PlanetaryForecastWithBands{
+            .origin_year = cfg.origin_year,
+            .horizon_len = h_len,
+            .points = undefined,
+        };
+        for (0..CONFORMAL_MAX_HORIZON) |hi| {
+            if (hi < h_len) {
+                const pt = planet.step();
+                out.points[hi] = .{
+                    .year = pt.year,
+                    .horizon = @intCast(hi + 1),
+                    .pop = cal.makeBand(.pop, hi, pt.pop),
+                    .cbr = cal.makeBand(.cbr, hi, pt.cbr),
+                    .cdr = cal.makeBand(.cdr, hi, pt.cdr),
+                    .le = cal.makeBand(.le, hi, pt.le),
+                    .io_const_usd = cal.makeBand(.io, hi, pt.io_const_usd),
+                    .so_const_usd = cal.makeBand(.so, hi, pt.so_const_usd),
+                    .fpc_kcal = cal.makeBand(.fpc, hi, pt.fpc_kcal),
+                    .co2_above_280_ppm = cal.makeBand(.co2, hi, pt.co2_above_280_ppm),
+                    .fossil_twh = cal.makeBand(.nrur, hi, pt.fossil_twh),
+                };
+            } else {
+                const zero_b = ForecastBand{ .p10 = 0.0, .p50 = 0.0, .p90 = 0.0 };
+                out.points[hi] = .{
+                    .year = cfg.origin_year + @as(u16, @intCast(hi + 1)),
+                    .horizon = @intCast(hi + 1),
+                    .pop = zero_b,
+                    .cbr = zero_b,
+                    .cdr = zero_b,
+                    .le = zero_b,
+                    .io_const_usd = zero_b,
+                    .so_const_usd = zero_b,
+                    .fpc_kcal = zero_b,
+                    .co2_above_280_ppm = zero_b,
+                    .fossil_twh = zero_b,
+                };
+            }
+        }
+        return out;
+    }
+};
+
+pub const ForecastOutputFormat = enum {
+    table,
+    csv,
+    json,
+};
+
+pub const ForecastCliConfig = struct {
+    origin_year: u16 = 2023,
+    horizon: u16 = 10,
+    scenario_name: []const u8 = "baseline_bau",
+    policy: PolicyScenario = PolicyScenario.baseline_bau,
+    enable_finance: bool = false,
+    format: ForecastOutputFormat = .table,
+};
+
+inline fn finiteOrZero(v: f64) f64 {
+    return if (std.math.isFinite(v)) v else 0.0;
+}
+
+/// Emit a strictly causal planetary forecast + conformal P10/P90 intervals in table, CSV, or JSON format.
+pub fn writeForecastOutput(
+    out: anytype,
+    ds: *const EmpiricalDataset,
+    cfg: ForecastCliConfig,
+) !void {
+    const cal_h: u16 = @min(cfg.horizon, @as(u16, CONFORMAL_MAX_HORIZON));
+    const cal = ConformalCalibrator.calibrate(ds, .{
+        .origin_year = cfg.origin_year,
+        .horizon_len = cal_h,
+        .spinup_years = 20,
+        .cal_window_years = 20,
+        .alpha = 0.20,
+        .enable_finance = cfg.enable_finance,
+    });
+
+    var planet = PlanetaryAssimilatedState.assimilate(ds, .{
+        .origin_year = cfg.origin_year,
+        .spinup_years = 20,
+        .enable_finance = cfg.enable_finance,
+    });
+
+    switch (cfg.format) {
+        .json => {
+            try out.print(
+                \\{{
+                \\  "origin_year": {d},
+                \\  "horizon": {d},
+                \\  "scenario": "{s}",
+                \\  "finance_enabled": {s},
+                \\  "conformal_max_horizon": {d},
+                \\  "forecast": [
+                \\
+            , .{
+                cfg.origin_year,
+                cfg.horizon,
+                cfg.scenario_name,
+                if (cfg.enable_finance) "true" else "false",
+                CONFORMAL_MAX_HORIZON,
+            });
+
+            for (0..cfg.horizon) |hi| {
+                const pt = planet.stepWithPolicy(cfg.policy, 1.0, 1.0);
+                const comma: []const u8 = if (hi + 1 < cfg.horizon) "," else "";
+                try out.print(
+                    \\    {{
+                    \\      "year": {d},
+                    \\      "horizon": {d},
+                    \\      "pop": {d:.2},
+                    \\      "p1": {d:.2},
+                    \\      "p2": {d:.2},
+                    \\      "p3": {d:.2},
+                    \\      "p4": {d:.2},
+                    \\      "cbr": {d:.6},
+                    \\      "cdr": {d:.6},
+                    \\      "le": {d:.6},
+                    \\      "io_const_usd": {d:.2},
+                    \\      "so_const_usd": {d:.2},
+                    \\      "fpc_kcal": {d:.4},
+                    \\      "co2_above_280_ppm": {d:.6},
+                    \\      "fossil_twh": {d:.4},
+                    \\      "temperature_anomaly": {d:.6},
+                    \\      "food_ratio": {d:.6},
+                    \\      "fcaor": {d:.6},
+                    \\      "nrfr": {d:.6},
+                    \\      "ppolx": {d:.6},
+                    \\      "unemployment_multiplier": {d:.6},
+                    \\      "inflation": {d:.6},
+                    \\
+                , .{
+                    pt.year,
+                    hi + 1,
+                    finiteOrZero(pt.pop),
+                    finiteOrZero(pt.p1),
+                    finiteOrZero(pt.p2),
+                    finiteOrZero(pt.p3),
+                    finiteOrZero(pt.p4),
+                    finiteOrZero(pt.cbr),
+                    finiteOrZero(pt.cdr),
+                    finiteOrZero(pt.le),
+                    finiteOrZero(pt.io_const_usd),
+                    finiteOrZero(pt.so_const_usd),
+                    finiteOrZero(pt.fpc_kcal),
+                    finiteOrZero(pt.co2_above_280_ppm),
+                    finiteOrZero(pt.fossil_twh),
+                    finiteOrZero(pt.temperature_anomaly),
+                    finiteOrZero(pt.food_ratio),
+                    finiteOrZero(pt.fcaor),
+                    finiteOrZero(pt.nrfr),
+                    finiteOrZero(pt.ppolx),
+                    finiteOrZero(pt.unemployment_multiplier),
+                    finiteOrZero(pt.inflation),
+                });
+
+                if (hi < CONFORMAL_MAX_HORIZON) {
+                    const b_pop = cal.makeBand(.pop, hi, pt.pop);
+                    const b_cbr = cal.makeBand(.cbr, hi, pt.cbr);
+                    const b_cdr = cal.makeBand(.cdr, hi, pt.cdr);
+                    const b_le = cal.makeBand(.le, hi, pt.le);
+                    const b_io = cal.makeBand(.io, hi, pt.io_const_usd);
+                    const b_so = cal.makeBand(.so, hi, pt.so_const_usd);
+                    const b_fpc = cal.makeBand(.fpc, hi, pt.fpc_kcal);
+                    const b_co2 = cal.makeBand(.co2, hi, pt.co2_above_280_ppm);
+                    const b_nrur = cal.makeBand(.nrur, hi, pt.fossil_twh);
+                    try out.print(
+                        \\      "intervals": {{
+                        \\        "pop": {{ "p10": {d:.2}, "p90": {d:.2} }},
+                        \\        "cbr": {{ "p10": {d:.6}, "p90": {d:.6} }},
+                        \\        "cdr": {{ "p10": {d:.6}, "p90": {d:.6} }},
+                        \\        "le": {{ "p10": {d:.6}, "p90": {d:.6} }},
+                        \\        "io_const_usd": {{ "p10": {d:.2}, "p90": {d:.2} }},
+                        \\        "so_const_usd": {{ "p10": {d:.2}, "p90": {d:.2} }},
+                        \\        "fpc_kcal": {{ "p10": {d:.4}, "p90": {d:.4} }},
+                        \\        "co2_above_280_ppm": {{ "p10": {d:.6}, "p90": {d:.6} }},
+                        \\        "fossil_twh": {{ "p10": {d:.4}, "p90": {d:.4} }}
+                        \\      }}
+                        \\    }}{s}
+                        \\
+                    , .{
+                        finiteOrZero(b_pop.p10),  finiteOrZero(b_pop.p90),
+                        finiteOrZero(b_cbr.p10),  finiteOrZero(b_cbr.p90),
+                        finiteOrZero(b_cdr.p10),  finiteOrZero(b_cdr.p90),
+                        finiteOrZero(b_le.p10),   finiteOrZero(b_le.p90),
+                        finiteOrZero(b_io.p10),   finiteOrZero(b_io.p90),
+                        finiteOrZero(b_so.p10),   finiteOrZero(b_so.p90),
+                        finiteOrZero(b_fpc.p10),  finiteOrZero(b_fpc.p90),
+                        finiteOrZero(b_co2.p10),  finiteOrZero(b_co2.p90),
+                        finiteOrZero(b_nrur.p10), finiteOrZero(b_nrur.p90),
+                        comma,
+                    });
+                } else {
+                    try out.print("      \"intervals\": null\n    }}{s}\n", .{comma});
+                }
+            }
+            try out.print("  ]\n}}\n", .{});
+        },
+        .csv => {
+            try out.print(
+                "year,horizon,pop,p1,p2,p3,p4,cbr,cdr,le,io_const_usd,so_const_usd,fpc_kcal,co2_above_280_ppm,fossil_twh,temperature_anomaly,food_ratio,fcaor,nrfr,ppolx,unemployment_multiplier,inflation,pop_p10,pop_p90,cbr_p10,cbr_p90,cdr_p10,cdr_p90,le_p10,le_p90,io_const_usd_p10,io_const_usd_p90,so_const_usd_p10,so_const_usd_p90,fpc_kcal_p10,fpc_kcal_p90,co2_above_280_ppm_p10,co2_above_280_ppm_p90,fossil_twh_p10,fossil_twh_p90\n",
+                .{},
+            );
+            for (0..cfg.horizon) |hi| {
+                const pt = planet.stepWithPolicy(cfg.policy, 1.0, 1.0);
+                try out.print(
+                    "{d},{d},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.6},{d:.6},{d:.6},{d:.2},{d:.2},{d:.4},{d:.6},{d:.4},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6}",
+                    .{
+                        pt.year,
+                        hi + 1,
+                        finiteOrZero(pt.pop),
+                        finiteOrZero(pt.p1),
+                        finiteOrZero(pt.p2),
+                        finiteOrZero(pt.p3),
+                        finiteOrZero(pt.p4),
+                        finiteOrZero(pt.cbr),
+                        finiteOrZero(pt.cdr),
+                        finiteOrZero(pt.le),
+                        finiteOrZero(pt.io_const_usd),
+                        finiteOrZero(pt.so_const_usd),
+                        finiteOrZero(pt.fpc_kcal),
+                        finiteOrZero(pt.co2_above_280_ppm),
+                        finiteOrZero(pt.fossil_twh),
+                        finiteOrZero(pt.temperature_anomaly),
+                        finiteOrZero(pt.food_ratio),
+                        finiteOrZero(pt.fcaor),
+                        finiteOrZero(pt.nrfr),
+                        finiteOrZero(pt.ppolx),
+                        finiteOrZero(pt.unemployment_multiplier),
+                        finiteOrZero(pt.inflation),
+                    },
+                );
+                if (hi < CONFORMAL_MAX_HORIZON) {
+                    const b_pop = cal.makeBand(.pop, hi, pt.pop);
+                    const b_cbr = cal.makeBand(.cbr, hi, pt.cbr);
+                    const b_cdr = cal.makeBand(.cdr, hi, pt.cdr);
+                    const b_le = cal.makeBand(.le, hi, pt.le);
+                    const b_io = cal.makeBand(.io, hi, pt.io_const_usd);
+                    const b_so = cal.makeBand(.so, hi, pt.so_const_usd);
+                    const b_fpc = cal.makeBand(.fpc, hi, pt.fpc_kcal);
+                    const b_co2 = cal.makeBand(.co2, hi, pt.co2_above_280_ppm);
+                    const b_nrur = cal.makeBand(.nrur, hi, pt.fossil_twh);
+                    try out.print(
+                        ",{d:.2},{d:.2},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.6},{d:.2},{d:.2},{d:.2},{d:.2},{d:.4},{d:.4},{d:.6},{d:.6},{d:.4},{d:.4}\n",
+                        .{
+                            finiteOrZero(b_pop.p10),  finiteOrZero(b_pop.p90),
+                            finiteOrZero(b_cbr.p10),  finiteOrZero(b_cbr.p90),
+                            finiteOrZero(b_cdr.p10),  finiteOrZero(b_cdr.p90),
+                            finiteOrZero(b_le.p10),   finiteOrZero(b_le.p90),
+                            finiteOrZero(b_io.p10),   finiteOrZero(b_io.p90),
+                            finiteOrZero(b_so.p10),   finiteOrZero(b_so.p90),
+                            finiteOrZero(b_fpc.p10),  finiteOrZero(b_fpc.p90),
+                            finiteOrZero(b_co2.p10),  finiteOrZero(b_co2.p90),
+                            finiteOrZero(b_nrur.p10), finiteOrZero(b_nrur.p90),
+                        },
+                    );
+                } else {
+                    try out.print(",,,,,,,,,,,,,,,,,,\n", .{});
+                }
+            }
+        },
+        .table => {
+            try out.print("=== Zigworld Planetary Forecast (Origin: {d}, Horizon: {d} yr, Scenario: {s}, Finance: {s}) ===\n", .{
+                cfg.origin_year,
+                cfg.horizon,
+                cfg.scenario_name,
+                if (cfg.enable_finance) "ON" else "OFF",
+            });
+            try out.print("Year | Pop (B) [P10..P90]    | LE    | IO ($T) | SO ($T) | FPC  | CO2+  | TWh     | Temp  | FoodR | FCAOR | uMult | Infl%\n", .{});
+            try out.print("-----+-----------------------+-------+---------+---------+------+-------+---------+-------+-------+-------+-------+------\n", .{});
+            for (0..cfg.horizon) |hi| {
+                const pt = planet.stepWithPolicy(cfg.policy, 1.0, 1.0);
+                if (hi < CONFORMAL_MAX_HORIZON) {
+                    const b_pop = cal.makeBand(.pop, hi, pt.pop);
+                    try out.print("{d} | {d:5.2} [{d:5.2}..{d:5.2}]    | {d:5.2} | {d:7.2} | {d:7.2} | {d:4.0} | {d:5.1} | {d:7.0} | {d:5.2} | {d:5.3} | {d:5.3} | {d:5.3} | {d:5.2}\n", .{
+                        pt.year,
+                        finiteOrZero(pt.pop) / 1.0e9,
+                        finiteOrZero(b_pop.p10) / 1.0e9,
+                        finiteOrZero(b_pop.p90) / 1.0e9,
+                        finiteOrZero(pt.le),
+                        finiteOrZero(pt.io_const_usd) / 1.0e12,
+                        finiteOrZero(pt.so_const_usd) / 1.0e12,
+                        finiteOrZero(pt.fpc_kcal),
+                        finiteOrZero(pt.co2_above_280_ppm),
+                        finiteOrZero(pt.fossil_twh),
+                        finiteOrZero(pt.temperature_anomaly),
+                        finiteOrZero(pt.food_ratio),
+                        finiteOrZero(pt.fcaor),
+                        finiteOrZero(pt.unemployment_multiplier),
+                        finiteOrZero(pt.inflation) * 100.0,
+                    });
+                } else {
+                    try out.print("{d} | {d:5.2} [     n/a    ]    | {d:5.2} | {d:7.2} | {d:7.2} | {d:4.0} | {d:5.1} | {d:7.0} | {d:5.2} | {d:5.3} | {d:5.3} | {d:5.3} | {d:5.2}\n", .{
+                        pt.year,
+                        finiteOrZero(pt.pop) / 1.0e9,
+                        finiteOrZero(pt.le),
+                        finiteOrZero(pt.io_const_usd) / 1.0e12,
+                        finiteOrZero(pt.so_const_usd) / 1.0e12,
+                        finiteOrZero(pt.fpc_kcal),
+                        finiteOrZero(pt.co2_above_280_ppm),
+                        finiteOrZero(pt.fossil_twh),
+                        finiteOrZero(pt.temperature_anomaly),
+                        finiteOrZero(pt.food_ratio),
+                        finiteOrZero(pt.fcaor),
+                        finiteOrZero(pt.unemployment_multiplier),
+                        finiteOrZero(pt.inflation) * 100.0,
+                    });
+                }
+            }
+        },
+    }
+}
+
+// ============================================================================
+// EMBEDDED UNIT TESTS (CLI Scenario Parsing, Conformal Edge Safety, JSON/CSV)
+// ============================================================================
+
+test "PolicyScenario: fromName and canonicalName round-trip all 5 presets and reject invalid names" {
+    const cases = [_]struct { name: []const u8, expected: PolicyScenario }{
+        .{ .name = "baseline_bau", .expected = PolicyScenario.baseline_bau },
+        .{ .name = "green_transition", .expected = PolicyScenario.green_transition },
+        .{ .name = "demographic_education", .expected = PolicyScenario.demographic_education },
+        .{ .name = "circular_agriculture", .expected = PolicyScenario.circular_agriculture },
+        .{ .name = "combined_sustainability", .expected = PolicyScenario.combined_sustainability },
+    };
+
+    for (cases) |c| {
+        const parsed = PolicyScenario.fromName(c.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(c.expected, parsed);
+        const canon = PolicyScenario.canonicalName(c.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(c.name, canon);
+    }
+
+    for ([_][]const u8{ "", "BAU", "green", "baseline", "combined", "unknown_policy" }) |bad| {
+        try std.testing.expectEqual(@as(?PolicyScenario, null), PolicyScenario.fromName(bad));
+        try std.testing.expectEqual(@as(?[]const u8, null), PolicyScenario.canonicalName(bad));
+    }
+}
+
+test "ConformalCalibrator: makeBand edge safety (zero, negative, NaN, Inf) and POD invariants" {
+    const ds = try EmpiricalDataset.load(std.testing.allocator);
+    defer ds.deinit(std.testing.allocator);
+
+    const cal = ConformalCalibrator.calibrate(ds, .{ .origin_year = 2023, .horizon_len = 5, .alpha = 0.20 });
+
+    // Valid positive point produces strict ordering 0 < P10 < P50 < P90
+    const b_ok = cal.makeBand(.pop, 0, 8.2e9);
+    try std.testing.expect(b_ok.p10 > 0.0 and b_ok.p10 < b_ok.p50 and b_ok.p50 < b_ok.p90);
+
+    // Zero, negative, NaN, and Inf inputs collapse cleanly to 0.0 without NaN/Inf
+    for ([_]f64{ 0.0, -100.0, std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |edge| {
+        const b = cal.makeBand(.io, 2, edge);
+        try std.testing.expectEqual(@as(f64, 0.0), b.p10);
+        try std.testing.expectEqual(@as(f64, 0.0), b.p50);
+        try std.testing.expectEqual(@as(f64, 0.0), b.p90);
+    }
+
+    // Horizon index beyond CONFORMAL_MAX_HORIZON clamps safely without OOB
+    const b_far = cal.makeBand(.co2, 999, 140.0);
+    try std.testing.expect(std.math.isFinite(b_far.p10) and b_far.p10 > 0.0 and b_far.p10 < b_far.p50 and b_far.p50 < b_far.p90);
+}
+
+test "Forecast CLI formatters: writeForecastOutput emits valid parseable JSON and exact-column CSV" {
+    const ds = try EmpiricalDataset.load(std.testing.allocator);
+    defer ds.deinit(std.testing.allocator);
+
+    // 1. JSON output including both conformal-banded steps (h <= 11) and null-interval step (h = 12)
+    var json_buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer json_buf.deinit();
+    try writeForecastOutput(json_buf.writer(), ds, .{
+        .origin_year = 2023,
+        .horizon = 12,
+        .scenario_name = "green_transition",
+        .policy = PolicyScenario.green_transition,
+        .enable_finance = true,
+        .format = .json,
+    });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.items, .{});
+    defer parsed.deinit();
+    const root_obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, 2023), root_obj.get("origin_year").?.integer);
+    try std.testing.expectEqual(@as(i64, 12), root_obj.get("horizon").?.integer);
+    try std.testing.expectEqualStrings("green_transition", root_obj.get("scenario").?.string);
+    try std.testing.expectEqual(true, root_obj.get("finance_enabled").?.bool);
+    const arr = root_obj.get("forecast").?.array;
+    try std.testing.expectEqual(@as(usize, 12), arr.items.len);
+    // Horizon 1 has structured P10/P90 intervals; horizon 12 (> CONFORMAL_MAX_HORIZON=11) emits null
+    try std.testing.expect(arr.items[0].object.get("intervals").? == .object);
+    try std.testing.expect(arr.items[11].object.get("intervals").? == .null);
+
+    // 2. CSV output has consistent 40-column rows across header, banded rows, and post-conformal rows
+    var csv_buf = std.ArrayList(u8).init(std.testing.allocator);
+    defer csv_buf.deinit();
+    try writeForecastOutput(csv_buf.writer(), ds, .{
+        .origin_year = 2023,
+        .horizon = 12,
+        .scenario_name = "baseline_bau",
+        .policy = PolicyScenario.baseline_bau,
+        .enable_finance = false,
+        .format = .csv,
+    });
+
+    var line_it = std.mem.splitScalar(u8, std.mem.trimRight(u8, csv_buf.items, "\n"), '\n');
+    const header = line_it.next() orelse return error.TestUnexpectedResult;
+    const expected_commas = std.mem.count(u8, header, ",");
+    try std.testing.expectEqual(@as(usize, 39), expected_commas); // 40 columns
+    var row_count: usize = 0;
+    while (line_it.next()) |line| {
+        try std.testing.expectEqual(expected_commas, std.mem.count(u8, line, ","));
+        row_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 12), row_count);
+}

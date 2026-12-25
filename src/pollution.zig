@@ -3,9 +3,9 @@ const std = @import("std");
 /// The state of the Persistent Pollution sector (PROJECT.md § Interface Contracts).
 /// Plain Old Data (POD) struct: 40 bytes, natural alignment 8.
 pub const PollutionState = struct {
-    ppol: f64,             // Persistent pollution units (Initial: 2.5e7)
-    ppolx: f64,            // Index normalized to 1970 (1.36e8)
-    delay_stages: [3]f64,  // 3rd-order delay transmission state [x1, x2, x3]
+    ppol: f64, // Persistent pollution units (Initial: 2.5e7)
+    ppolx: f64, // Index normalized to 1970 (1.36e8)
+    delay_stages: [3]f64, // 3rd-order delay transmission state [x1, x2, x3]
 };
 
 /// Hardware-aligned age-specific toxicological vulnerability profile (PROJECT.md § Interface Contracts).
@@ -17,9 +17,9 @@ pub const PollutionCurves = struct {
 /// Step output returned by value (PROJECT.md § Interface Contracts).
 /// POD struct: 24 bytes, natural alignment 8 (fits within a single 64-byte cache line).
 pub const PollutionOutput = struct {
-    ppol: f64,  // Updated persistent pollution stock (>= 0.0)
+    ppol: f64, // Updated persistent pollution stock (>= 0.0)
     ppolx: f64, // Normalized pollution index (>= 0.0)
-    lmp: f64,   // Lifetime multiplier from pollution [0.05, 1.00]
+    lmp: f64, // Lifetime multiplier from pollution [0.05, 1.00]
 };
 
 /// High-speed safe division preventing NaN, Inf, and division-by-zero.
@@ -39,19 +39,18 @@ pub inline fn safeDiv(numerator: f64, denominator: f64, fallback: f64) f64 {
 
 /// Sanitize floating-point inputs against NaN, Inf, and negative values.
 pub inline fn sanitizeNonNegative(val: f64) f64 {
-    if (std.math.isNan(val) or std.math.isInf(val)) return 0.0;
-    return @max(0.0, val);
+    return if (val > 0.0 and val < std.math.inf(f64)) val else 0.0;
 }
 
 /// The Persistent Pollution Engine (PROJECT.md § Interface Contracts)
 pub const PollutionEngine = struct {
     state: PollutionState,
 
-    pub const PPOLI: f64 = 2.5e7;        // Persistent Pollution Initial (units)
-    pub const PPOL70: f64 = 1.36e8;      // 1970 Persistent Pollution Benchmark (units)
+    pub const PPOLI: f64 = 2.5e7; // Persistent Pollution Initial (units)
+    pub const PPOL70: f64 = 1.36e8; // 1970 Persistent Pollution Benchmark (units)
     pub const INITIAL_PPGR: f64 = 1.2e7; // Initial generation rate (units/yr)
-    pub const PPTD: f64 = 20.0;          // Persistent Pollution Transmission Delay (years)
-    pub const AHL70: f64 = 1.5;          // Assimilation Half-Life in 1970 (years)
+    pub const PPTD: f64 = 20.0; // Persistent Pollution Transmission Delay (years)
+    pub const AHL70: f64 = 1.5; // Assimilation Half-Life in 1970 (years)
 
     // Empirical World3 Table for LMP(PPOLX)
     // Knots: PPOLX in [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
@@ -160,10 +159,15 @@ pub const PollutionEngine = struct {
     pub fn calculateMortalityMultiplier(ppolx: f64, vuln_profile: *const [104]f64) [104]f64 {
         const lmp = PollutionEngine.interpolateLMP(ppolx);
         var mult: [104]f64 = undefined;
-        const base_damage = @max(0.0, 1.0 - lmp);
-        for (0..104) |i| {
-            const v = @max(0.0, vuln_profile[i]);
-            mult[i] = @max(1.0, 1.0 + v * base_damage);
+        const V4 = @Vector(4, f64);
+        const v_zero: V4 = @splat(0.0);
+        const v_one: V4 = @splat(1.0);
+        const v_dmg: V4 = @splat(@max(0.0, 1.0 - lmp));
+        var i: usize = 0;
+        while (i < 104) : (i += 4) {
+            const v_raw: V4 = vuln_profile[i..][0..4].*;
+            const v = @max(v_zero, v_raw);
+            mult[i..][0..4].* = @max(v_one, v_one + v * v_dmg);
         }
         return mult;
     }
